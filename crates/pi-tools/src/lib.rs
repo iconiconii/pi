@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pi_agent_types::tool::ToolDefinition;
+use pi_ai_types::tool::{ToolDefinition, ToolResult};
 
 pub mod bash;
 pub mod error;
@@ -48,7 +48,7 @@ pub trait Tool: Send + Sync {
         &self,
         context: &ToolContext,
         arguments: serde_json::Value,
-    ) -> Result<pi_agent_types::tool::ToolResult, ToolError>;
+    ) -> Result<ToolResult, ToolError>;
 }
 
 #[must_use]

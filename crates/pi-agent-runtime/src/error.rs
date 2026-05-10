@@ -1,4 +1,4 @@
-use pi_agent_types::provider::ProviderError;
+use pi_ai_provider::ProviderError;
 use pi_session::SessionError;
 
 #[derive(Debug, thiserror::Error)]

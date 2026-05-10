@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path};
 
-use pi_agent_types::tool::{ToolCall, ToolResult};
+use pi_ai_types::tool::{ToolCall, ToolResult};
 use pi_tools::{Tool, ToolContext};
 use serde_json::Value;
 

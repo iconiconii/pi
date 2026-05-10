@@ -9,7 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pi-agent-types = { path = "../pi-agent-types" }
+pi-ai-types = { path = "../pi-ai-types" }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

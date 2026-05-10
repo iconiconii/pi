@@ -7,18 +7,16 @@ use std::{
 use async_trait::async_trait;
 use futures::Stream;
 use pi_agent_runtime::{AgentRuntime, RuntimeError, RuntimeEvent};
-use pi_agent_types::{
-    message::AgentMessage,
+use pi_ai_provider::{ProviderClient, ProviderError, ProviderEventStream, ProviderRequest};
+use pi_ai_test_support::{FakeProvider, FakeStep};
+use pi_ai_types::{
+    content::AssistantContentPart,
+    message::AiMessage,
     model::{ModelId, ProviderId},
-    provider::{
-        ProviderClient, ProviderError, ProviderEvent, ProviderEventStream, ProviderRequest,
-        StopReason,
-    },
-    session::SessionHeader,
+    stream::{AiStreamEvent, StopReason},
     tool::ToolCall,
 };
-use pi_provider_fake::{FakeProvider, FakeStep};
-use pi_session::SessionStore;
+use pi_session::{SessionHeader, SessionStore};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -35,9 +33,8 @@ async fn provider_error_returns_structured_runtime_error() {
 
     assert!(matches!(
         error,
-        RuntimeError::Provider(provider_error)
-            if provider_error.message == "provider failed"
-                && provider_error.code.as_deref() == Some("fake_provider")
+        RuntimeError::Provider(ProviderError::Provider { message })
+            if message == "provider failed"
     ));
 }
 
@@ -85,7 +82,7 @@ async fn unknown_tool_becomes_tool_result_and_continues() {
             .iter()
             .any(|message| matches!(
                 message,
-                AgentMessage::ToolResult(result)
+                AiMessage::ToolResult(result)
                     if result.tool_call_id == "call-unknown" && result.is_error
             ))
     );
@@ -123,16 +120,16 @@ async fn max_tool_iteration_limit_is_enforced() {
     assert_eq!(messages.len(), 3);
     assert!(matches!(
         &messages[1],
-        AgentMessage::Assistant(assistant)
+        AiMessage::Assistant(assistant)
             if assistant.content.iter().any(|part| matches!(
                 part,
-                pi_agent_types::content::AssistantContentPart::ToolCall(call)
+                AssistantContentPart::ToolCall(call)
                     if call.id == "call-loop"
             ))
     ));
     assert!(matches!(
         &messages[2],
-        AgentMessage::ToolResult(result) if result.tool_call_id == "call-loop"
+        AiMessage::ToolResult(result) if result.tool_call_id == "call-loop"
     ));
 }
 
@@ -223,7 +220,7 @@ struct PendingProviderStream {
 }
 
 impl Stream for PendingProviderStream {
-    type Item = Result<ProviderEvent, ProviderError>;
+    type Item = Result<AiStreamEvent, ProviderError>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if !self.did_notify {

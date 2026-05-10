@@ -1,13 +1,12 @@
 use pi_agent_runtime::{AgentRuntime, RuntimeEvent};
-use pi_agent_types::{
+use pi_ai_test_support::{FakeProvider, FakeStep};
+use pi_ai_types::{
     content::{AssistantContentPart, UserContent},
-    message::AgentMessage,
+    message::AiMessage,
     model::{ModelId, ProviderId},
-    provider::StopReason,
-    session::{SessionEntry, SessionHeader},
+    stream::StopReason,
 };
-use pi_provider_fake::{FakeProvider, FakeStep};
-use pi_session::SessionStore;
+use pi_session::{SessionEntry, SessionHeader, SessionStore};
 
 #[tokio::test]
 async fn prompt_persists_user_and_final_assistant_message() {
@@ -42,7 +41,7 @@ async fn prompt_persists_user_and_final_assistant_message() {
         SessionEntry::Message(entry)
             if matches!(
                 &entry.message,
-                AgentMessage::User(user)
+                AiMessage::User(user)
                     if user.content == UserContent::Text("hi".into())
             )
     ));
@@ -51,7 +50,7 @@ async fn prompt_persists_user_and_final_assistant_message() {
         SessionEntry::Message(entry)
             if matches!(
                 &entry.message,
-                AgentMessage::Assistant(assistant)
+                AiMessage::Assistant(assistant)
                     if assistant.content == vec![AssistantContentPart::Text {
                         text: "hello".into(),
                         text_signature: None
@@ -85,7 +84,7 @@ async fn assistant_message_uses_configured_api_metadata() {
         SessionEntry::Message(entry)
             if matches!(
                 &entry.message,
-                AgentMessage::Assistant(assistant) if assistant.api == "fake-api"
+                AiMessage::Assistant(assistant) if assistant.api == "fake-api"
             )
     ));
 }

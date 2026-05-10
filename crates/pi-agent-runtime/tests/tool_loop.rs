@@ -1,14 +1,13 @@
 use pi_agent_runtime::{AgentRuntime, RuntimeEvent};
-use pi_agent_types::{
+use pi_ai_test_support::{FakeProvider, FakeStep};
+use pi_ai_types::{
     content::ToolResultContentPart,
-    message::AgentMessage,
+    message::AiMessage,
     model::{ModelId, ProviderId},
-    provider::StopReason,
-    session::SessionHeader,
+    stream::StopReason,
     tool::ToolCall,
 };
-use pi_provider_fake::{FakeProvider, FakeStep};
-use pi_session::SessionStore;
+use pi_session::{SessionHeader, SessionStore};
 use pi_tools::ReadTool;
 use serde_json::json;
 
@@ -70,7 +69,7 @@ async fn tool_call_executes_and_continues_to_final_text() {
     assert_eq!(messages.len(), 4);
     assert!(matches!(
         &messages[2],
-        AgentMessage::ToolResult(result)
+        AiMessage::ToolResult(result)
             if result.tool_call_id == "call-1"
                 && result.tool_name == "read"
                 && !result.is_error
@@ -90,7 +89,7 @@ async fn tool_call_executes_and_continues_to_final_text() {
         requests[1]
             .messages
             .iter()
-            .any(|message| matches!(message, AgentMessage::ToolResult(_)))
+            .any(|message| matches!(message, AiMessage::ToolResult(_)))
     );
 }
 

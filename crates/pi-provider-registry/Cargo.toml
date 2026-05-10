@@ -1,0 +1,16 @@
+[package]
+name = "pi-provider-registry"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pi-ai-provider = { path = "../pi-ai-provider" }
+pi-ai-types = { path = "../pi-ai-types" }
+pi-auth-config = { path = "../pi-auth-config" }
+pi-provider-openai = { path = "../pi-provider-openai" }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

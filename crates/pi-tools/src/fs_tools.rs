@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use pi_agent_types::tool::{ToolDefinition, ToolResult};
+use pi_ai_types::tool::{ToolDefinition, ToolResult};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};

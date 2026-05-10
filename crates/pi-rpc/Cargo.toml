@@ -9,8 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pi-agent-types = { path = "../pi-agent-types" }
-pi-agent-runtime = { path = "../pi-agent-runtime" }
+pi-ai-types = { path = "../pi-ai-types" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

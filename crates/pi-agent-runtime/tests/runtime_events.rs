@@ -1,7 +1,7 @@
 use pi_agent_runtime::RuntimeEvent;
-use pi_agent_types::{
+use pi_ai_types::{
     content::AssistantContentPart,
-    provider::StopReason,
+    stream::StopReason,
     tool::{ToolCall, ToolResult},
 };
 use serde_json::{Map, Value, json};

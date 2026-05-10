@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use pi_agent_types::{
-    message::AgentMessage,
-    session::{
+use pi_ai_types::message::AiMessage;
+
+use crate::{
+    error::SessionError,
+    types::{
         MessageEntry, ModelChangeEntry, SessionEntry, SessionInfoEntry, ThinkingLevelChangeEntry,
     },
 };
 
-use crate::error::SessionError;
-
-pub(crate) fn active_messages(entries: &[SessionEntry]) -> Result<Vec<AgentMessage>, SessionError> {
+pub(crate) fn active_messages(entries: &[SessionEntry]) -> Result<Vec<AiMessage>, SessionError> {
     active_branch(entries).map(|branch| {
         branch
             .into_iter()

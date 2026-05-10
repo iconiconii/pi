@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use pi_agent_runtime::RuntimeEvent;
-use pi_agent_types::{
+use pi_ai_types::{
     model::{ModelId, ProviderId, ThinkingLevel},
-    provider::StopReason,
+    runtime::RuntimeEvent,
+    stream::StopReason,
 };
 use pi_rpc::{
     RpcCommand, RpcError, RpcHandler, RpcResponse, RpcResponseResult, RpcRuntime, RpcSessionState,

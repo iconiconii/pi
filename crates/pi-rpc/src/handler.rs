@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use pi_agent_runtime::RuntimeEvent;
+use pi_ai_types::runtime::RuntimeEvent;
 
 use crate::types::{RpcCommand, RpcError, RpcResponse, RpcResponseResult, RpcSessionState};
 

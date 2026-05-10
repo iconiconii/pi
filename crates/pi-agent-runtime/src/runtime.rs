@@ -5,15 +5,16 @@ use std::{
 };
 
 use futures::StreamExt;
-use pi_agent_types::{
+use pi_ai_provider::{ProviderClient, ProviderEventStream, ProviderRequest};
+use pi_ai_types::{
     content::{AssistantContentPart, ToolResultContentPart, UserContent},
-    message::{AgentMessage, AssistantMessage, ToolResultMessage, Usage, UsageCost, UserMessage},
+    message::{AiMessage, AssistantMessage, ToolResultMessage, UserMessage},
     model::{ModelId, ThinkingLevel},
-    provider::{ProviderClient, ProviderEvent, ProviderRequest, StopReason},
-    session::{MessageEntry, SessionEntry},
+    stream::{AiStreamEvent, StopReason},
     tool::{ToolCall, ToolDefinition, ToolResult},
+    usage::{Usage, UsageCost},
 };
-use pi_session::SessionStore;
+use pi_session::{MessageEntry, SessionEntry, SessionStore};
 use pi_tools::Tool;
 use uuid::Uuid;
 
@@ -119,7 +120,7 @@ where
     ) -> Result<Vec<RuntimeEvent>, RuntimeError> {
         self.check_aborted()?;
         let timestamp = timestamp();
-        self.append_message(AgentMessage::User(UserMessage {
+        self.append_message(AiMessage::User(UserMessage {
             content: UserContent::Text(text.into()),
             timestamp,
         }))?;
@@ -138,7 +139,7 @@ where
                 });
             }
 
-            self.append_assistant_message(turn.assistant_content, turn.stop_reason)?;
+            self.append_assistant_message(turn.assistant_content, turn.stop_reason, turn.usage)?;
             events.extend(turn.events);
 
             if !has_tool_calls {
@@ -170,31 +171,35 @@ where
         let mut events = Vec::new();
         let mut tool_calls = Vec::new();
         let mut stop_reason = StopReason::Stop;
+        let mut usage = None;
 
         while let Some(event) = self.next_provider_event(&mut stream).await? {
             self.check_aborted()?;
             match event {
-                ProviderEvent::TextDelta { text } => {
+                AiStreamEvent::TextDelta { text } => {
                     push_text_content(&mut assistant_content, &text);
                     events.push(RuntimeEvent::AssistantText { text });
                 }
-                ProviderEvent::ThinkingDelta { text } => {
+                AiStreamEvent::ThinkingDelta { text } => {
                     push_thinking_content(&mut assistant_content, &text);
                     events.push(RuntimeEvent::AssistantThinking { text });
                 }
-                ProviderEvent::Content { content } => {
+                AiStreamEvent::Content { content } => {
                     collect_tool_calls_from_content(&content, &mut tool_calls, &mut events);
                     assistant_content.extend(content.clone());
                     events.push(RuntimeEvent::AssistantContent { content });
                 }
-                ProviderEvent::ToolCall(tool_call) => {
+                AiStreamEvent::ToolCall(tool_call) => {
                     assistant_content.push(AssistantContentPart::ToolCall(tool_call.clone()));
                     events.push(RuntimeEvent::ToolCall {
                         call: tool_call.clone(),
                     });
                     tool_calls.push(tool_call);
                 }
-                ProviderEvent::Stop { reason } => {
+                AiStreamEvent::Usage { usage: event_usage } => {
+                    usage = Some(event_usage);
+                }
+                AiStreamEvent::Stop { reason } => {
                     stop_reason = reason;
                     events.push(RuntimeEvent::Stop {
                         reason: stop_reason.clone(),
@@ -207,14 +212,15 @@ where
             assistant_content,
             events,
             stop_reason,
+            usage,
             tool_calls,
         })
     }
 
     async fn next_provider_event(
         &self,
-        stream: &mut pi_agent_types::provider::ProviderEventStream,
-    ) -> Result<Option<ProviderEvent>, RuntimeError> {
+        stream: &mut ProviderEventStream,
+    ) -> Result<Option<AiStreamEvent>, RuntimeError> {
         let abort_handle = self.abort_handle.clone();
         tokio::select! {
             event = stream.next() => event.transpose().map_err(RuntimeError::Provider),
@@ -240,8 +246,9 @@ where
         &mut self,
         content: Vec<AssistantContentPart>,
         stop_reason: StopReason,
+        usage: Option<Usage>,
     ) -> Result<(), RuntimeError> {
-        self.append_message(AgentMessage::Assistant(AssistantMessage {
+        self.append_message(AiMessage::Assistant(AssistantMessage {
             content,
             api: self.api.clone(),
             provider: self.model.provider.0.clone(),
@@ -249,7 +256,7 @@ where
             response_model: None,
             response_id: None,
             diagnostics: Vec::new(),
-            usage: zero_usage(),
+            usage: usage.unwrap_or_else(zero_usage),
             stop_reason,
             error_message: None,
             timestamp: timestamp(),
@@ -258,7 +265,7 @@ where
     }
 
     fn append_tool_result(&mut self, result: &ToolResult) -> Result<(), RuntimeError> {
-        self.append_message(AgentMessage::ToolResult(ToolResultMessage {
+        self.append_message(AiMessage::ToolResult(ToolResultMessage {
             tool_call_id: result.call_id.clone(),
             tool_name: result.name.clone(),
             content: vec![ToolResultContentPart::Text {
@@ -272,7 +279,7 @@ where
         Ok(())
     }
 
-    fn append_message(&mut self, message: AgentMessage) -> Result<(), RuntimeError> {
+    fn append_message(&mut self, message: AiMessage) -> Result<(), RuntimeError> {
         let entry = MessageEntry {
             id: new_entry_id(),
             parent_id: latest_entry_id(self.session.entries()).map(ToOwned::to_owned),
@@ -307,6 +314,7 @@ struct ProviderTurn {
     assistant_content: Vec<AssistantContentPart>,
     events: Vec<RuntimeEvent>,
     stop_reason: StopReason,
+    usage: Option<Usage>,
     tool_calls: Vec<ToolCall>,
 }
 

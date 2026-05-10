@@ -1,11 +1,10 @@
 use pi_agent_runtime::AgentRuntime;
-use pi_agent_types::{
+use pi_ai_test_support::{FakeProvider, FakeStep};
+use pi_ai_types::{
     model::{ModelId, ProviderId},
-    provider::StopReason,
-    session::SessionHeader,
+    stream::StopReason,
 };
-use pi_provider_fake::{FakeProvider, FakeStep};
-use pi_session::SessionStore;
+use pi_session::{SessionHeader, SessionStore};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -4,12 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pi_agent_types::{
-    message::AgentMessage,
-    session::{SessionEntry, SessionHeader},
-};
+use pi_ai_types::message::AiMessage;
 
-use crate::{error::SessionError, tree};
+use crate::{
+    error::SessionError,
+    tree,
+    types::{SessionEntry, SessionHeader},
+};
 
 #[derive(Debug)]
 pub struct SessionStore {
@@ -113,7 +114,7 @@ impl SessionStore {
     ///
     /// Returns [`SessionError`] if the active branch contains duplicate entry ids, references a
     /// missing parent, or contains a cycle.
-    pub fn active_messages(&self) -> Result<Vec<AgentMessage>, SessionError> {
+    pub fn active_messages(&self) -> Result<Vec<AiMessage>, SessionError> {
         tree::active_messages(&self.entries)
     }
 }

@@ -1,12 +1,14 @@
 use std::fs;
 
-use pi_agent_types::{
+use pi_ai_types::message::AiMessage;
+use pi_ai_types::{
     content::{AssistantContentPart, UserContent, UserContentPart},
-    message::{AgentMessage, AssistantMessage, Usage, UsageCost, UserMessage},
-    provider::StopReason,
-    session::{MessageEntry, ModelChangeEntry, SessionEntry, SessionHeader, SessionInfoEntry},
+    message::{AssistantMessage, UserMessage},
+    stream::StopReason,
+    usage::{Usage, UsageCost},
 };
-use pi_session::{SessionError, SessionStore};
+use pi_session::{MessageEntry, SessionEntry, SessionHeader, SessionStore};
+use pi_session::{ModelChangeEntry, SessionError, SessionInfoEntry};
 
 #[test]
 fn appends_and_loads_jsonl_entries() {
@@ -19,7 +21,7 @@ fn appends_and_loads_jsonl_entries() {
         .append(SessionEntry::Message(message_entry(
             "entry-1",
             None,
-            AgentMessage::User(UserMessage {
+            AiMessage::User(UserMessage {
                 content: UserContent::Parts(vec![UserContentPart::Text {
                     text: "hello".into(),
                     text_signature: None,
@@ -310,7 +312,7 @@ fn session_header(id: &str) -> SessionHeader {
     }
 }
 
-fn message_entry(id: &str, parent_id: Option<&str>, message: AgentMessage) -> MessageEntry {
+fn message_entry(id: &str, parent_id: Option<&str>, message: AiMessage) -> MessageEntry {
     MessageEntry {
         id: id.into(),
         parent_id: parent_id.map(str::to_owned),
@@ -319,8 +321,8 @@ fn message_entry(id: &str, parent_id: Option<&str>, message: AgentMessage) -> Me
     }
 }
 
-fn user_message(text: &str) -> AgentMessage {
-    AgentMessage::User(UserMessage {
+fn user_message(text: &str) -> AiMessage {
+    AiMessage::User(UserMessage {
         content: UserContent::Parts(vec![UserContentPart::Text {
             text: text.into(),
             text_signature: None,
@@ -329,8 +331,8 @@ fn user_message(text: &str) -> AgentMessage {
     })
 }
 
-fn assistant_message(text: &str) -> AgentMessage {
-    AgentMessage::Assistant(AssistantMessage {
+fn assistant_message(text: &str) -> AiMessage {
+    AiMessage::Assistant(AssistantMessage {
         content: vec![AssistantContentPart::Text {
             text: text.into(),
             text_signature: None,

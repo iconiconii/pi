@@ -1,5 +1,5 @@
-use pi_agent_runtime::RuntimeEvent;
-use pi_agent_types::model::{ModelId, ThinkingLevel};
+use pi_ai_types::model::{ModelId, ThinkingLevel};
+use pi_ai_types::runtime::RuntimeEvent;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
