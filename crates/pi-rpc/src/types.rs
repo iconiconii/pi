@@ -1,0 +1,142 @@
+use pi_agent_runtime::RuntimeEvent;
+use pi_agent_types::model::{ModelId, ThinkingLevel};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcCommand {
+    Prompt { id: Option<String>, message: String },
+    GetState { id: Option<String> },
+    Abort { id: Option<String> },
+}
+
+impl RpcCommand {
+    #[must_use]
+    pub const fn id(&self) -> Option<&String> {
+        match self {
+            Self::Prompt { id, .. } | Self::GetState { id } | Self::Abort { id } => id.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcResponse {
+    pub id: Option<String>,
+    pub body: RpcResponseBody,
+}
+
+impl RpcResponse {
+    #[must_use]
+    pub const fn success(id: Option<String>, result: RpcResponseResult) -> Self {
+        Self {
+            id,
+            body: RpcResponseBody::Success { result },
+        }
+    }
+
+    #[must_use]
+    pub const fn error(id: Option<String>, error: RpcError) -> Self {
+        Self {
+            id,
+            body: RpcResponseBody::Error { error },
+        }
+    }
+}
+
+impl Serialize for RpcResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let wire = match &self.body {
+            RpcResponseBody::Success { result } => RpcResponseWire {
+                id: self.id.clone(),
+                success: true,
+                result: Some(result.clone()),
+                error: None,
+            },
+            RpcResponseBody::Error { error } => RpcResponseWire {
+                id: self.id.clone(),
+                success: false,
+                result: None,
+                error: Some(error.clone()),
+            },
+        };
+
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = RpcResponseWire::deserialize(deserializer)?;
+
+        match (wire.success, wire.result, wire.error) {
+            (true, Some(result), None) => Ok(Self::success(wire.id, result)),
+            (false, None, Some(error)) => Ok(Self::error(wire.id, error)),
+            (true, _, _) => Err(de::Error::custom(
+                "success response requires result and must not include error",
+            )),
+            (false, _, _) => Err(de::Error::custom(
+                "error response requires error and must not include result",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RpcResponseBody {
+    Success { result: RpcResponseResult },
+    Error { error: RpcError },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RpcResponseWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<RpcResponseResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcResponseResult {
+    Prompt { events: Vec<RuntimeEvent> },
+    State { state: RpcSessionState },
+    Abort {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcSessionState {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub model: ModelId,
+    #[serde(rename = "thinkingLevel")]
+    pub thinking_level: ThinkingLevel,
+    #[serde(rename = "messageCount")]
+    pub message_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[error("{message}")]
+pub struct RpcError {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl RpcError {
+    #[must_use]
+    pub fn coded(message: impl Into<String>, code: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: Some(code.into()),
+        }
+    }
+}
