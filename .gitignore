@@ -42,6 +42,7 @@ docs/superpowers/plans/*
 !docs/superpowers/plans/2026-05-10-rust-headless-cli-rpc.md
 !docs/superpowers/plans/2026-05-11-rust-headless-control-surface.md
 !docs/superpowers/plans/2026-05-11-rust-tui-foundation.md
+!docs/superpowers/plans/2026-05-11-rust-tui-async-runtime-loop.md
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
 collect.sh

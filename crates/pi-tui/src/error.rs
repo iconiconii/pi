@@ -10,4 +10,8 @@ pub enum TuiError {
     Runtime(#[from] pi_agent_runtime::RuntimeError),
     #[error("{0}")]
     Io(#[from] io::Error),
+    #[error("a prompt is already running")]
+    BusyPrompt,
+    #[error("runtime was lost after a task crash and cannot accept new prompts: {message}")]
+    RuntimeLost { message: String },
 }

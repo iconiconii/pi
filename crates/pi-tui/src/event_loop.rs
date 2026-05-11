@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 use pi_ai_types::runtime::RuntimeEvent;
-use pi_app_core::{CoreConfig, PreparedPromptRun, PromptRunOptions, prepare_prompt_run};
+use pi_app_core::{CoreConfig, PromptRunOptions, prepare_prompt_run};
 use pi_auth_config::EnvProvider;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     TuiError,
     app::{AppCommand, TuiApp},
     keymap::TuiAction,
+    runtime_task::{RuntimeController, RuntimeTaskMessage},
 };
 
 pub trait TuiRuntimeDriver {
@@ -22,7 +24,7 @@ pub struct TuiCoreOptions {
 
 pub struct TuiSession {
     app: TuiApp,
-    prepared: PreparedPromptRun,
+    runtime: RuntimeController,
 }
 
 impl TuiSession {
@@ -36,7 +38,10 @@ impl TuiSession {
         let model = prepared.runtime.model().clone();
         let app = TuiApp::new(model.provider.0, model.id);
 
-        Ok(Self { app, prepared })
+        Ok(Self {
+            app,
+            runtime: RuntimeController::new(prepared.runtime),
+        })
     }
 
     #[must_use]
@@ -48,34 +53,53 @@ impl TuiSession {
         &mut self.app
     }
 
-    /// Submits a prompt to the runtime and applies streamed events to the TUI state.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.runtime.is_running()
+    }
+
+    /// Submits a prompt to a spawned runtime task, streaming events back through `tx`.
+    ///
+    /// Returns immediately without awaiting runtime completion.
     ///
     /// # Errors
     ///
-    /// Returns runtime errors from provider, session, tool, or abort handling.
-    pub async fn submit_prompt(&mut self, prompt: String) -> Result<(), TuiError> {
-        self.app.begin_prompt(prompt.clone());
-        let app = &mut self.app;
-        let result = self
-            .prepared
-            .runtime
-            .prompt_with_event_sink(prompt, |event| {
-                app.apply_runtime_event(event.clone());
-                Ok(())
-            })
-            .await;
+    /// Returns `TuiError::BusyPrompt` when a prompt is already in flight.
+    /// On error the transcript and input are left unchanged.
+    pub fn submit_prompt(
+        &mut self,
+        prompt: String,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+    ) -> Result<(), TuiError> {
+        self.runtime.submit_prompt(prompt.clone(), tx)?;
+        self.app.begin_prompt(prompt);
+        Ok(())
+    }
 
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                app.fail_prompt(error.to_string());
-                Err(error.into())
+    /// Applies a streaming runtime message to TUI state and restores runtime ownership on finish.
+    pub fn handle_runtime_message(&mut self, message: RuntimeTaskMessage) {
+        match message {
+            RuntimeTaskMessage::Event(event) => {
+                self.app.apply_runtime_event(event);
+            }
+            RuntimeTaskMessage::Finished { runtime, result } => {
+                self.runtime.finish(runtime);
+                if let Err(error) = result {
+                    self.app.fail_prompt(error.to_string());
+                } else {
+                    self.app.complete_prompt();
+                }
+            }
+            RuntimeTaskMessage::Crashed { message } => {
+                self.runtime.mark_crashed(message.clone());
+                self.app.fail_prompt(message);
             }
         }
     }
 
-    pub fn abort(&self) {
-        self.prepared.runtime.abort();
+    pub fn abort(&mut self) {
+        self.runtime.abort();
+        self.app_mut().apply_action(TuiAction::AbortPrompt);
     }
 }
 

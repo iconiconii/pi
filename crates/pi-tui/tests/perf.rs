@@ -5,12 +5,13 @@ use pi_app_config::PathEnv;
 use pi_app_core::{CoreConfig, CoreConfigOptions, CoreMockArg, PromptRunOptions, SessionSelection};
 use pi_tui::{
     app::TuiApp,
-    event_loop::{TuiCoreOptions, TuiSession},
+    runtime_task::{RuntimeController, RuntimeTaskMessage},
     view::render_app,
 };
 use ratatui::{Terminal, backend::TestBackend};
 
 const RENDER_FRAMES: u32 = 1_000;
+const RUNTIME_EVENT_COUNT: usize = 10_000;
 
 #[test]
 #[ignore = "performance smoke; run explicitly with --ignored --nocapture"]
@@ -38,30 +39,103 @@ fn render_1000_frames_under_budget() {
     );
 }
 
+#[test]
+#[ignore = "performance smoke; run explicitly with --ignored --nocapture"]
+fn event_loop_handles_10000_runtime_events_under_budget() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.begin_prompt("perf test".to_owned());
+
+    let started = Instant::now();
+    for i in 0..RUNTIME_EVENT_COUNT {
+        app.apply_runtime_event(RuntimeEvent::AssistantText {
+            text: format!("token {i}"),
+        });
+    }
+    let elapsed = started.elapsed();
+    let avg_us = elapsed.as_micros() / RUNTIME_EVENT_COUNT as u128;
+
+    println!(
+        "event_loop events={RUNTIME_EVENT_COUNT} elapsed_ms={} avg_us={avg_us}",
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed.as_millis() < 500,
+        "applying {RUNTIME_EVENT_COUNT} events took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "performance smoke; run explicitly with --ignored --nocapture"]
+async fn mock_runtime_task_two_prompts_under_budget() {
+    let fixture = CoreFixture::new();
+    let env = BTreeMap::<String, String>::new();
+    let prepared =
+        pi_app_core::prepare_prompt_run(&fixture.config(), CoreFixture::prompt_options(), &env)
+            .expect("prepare should succeed");
+    let mut controller = RuntimeController::new(prepared.runtime);
+
+    let started = Instant::now();
+
+    for prompt in ["hello", "second"] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+        controller
+            .submit_prompt(prompt.to_owned(), tx)
+            .expect("submit should succeed");
+
+        loop {
+            match rx.recv().await.expect("channel open") {
+                RuntimeTaskMessage::Finished { runtime, result } => {
+                    result.expect("prompt should succeed");
+                    controller.finish(runtime);
+                    break;
+                }
+                RuntimeTaskMessage::Event(_) | RuntimeTaskMessage::Crashed { .. } => {}
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
+    println!(
+        "mock_runtime_task prompts=2 elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed.as_millis() < 1_000,
+        "two mock runtime task prompts took {elapsed:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "performance smoke; run explicitly with --ignored --nocapture"]
 async fn mock_runtime_two_prompts_under_budget() {
     let fixture = CoreFixture::new();
-    let mut session = TuiSession::start(
-        TuiCoreOptions {
-            config: fixture.config(),
-            prompt_options: CoreFixture::prompt_options(),
-        },
-        &BTreeMap::<String, String>::new(),
-    )
-    .expect("session should start");
+    let env = BTreeMap::<String, String>::new();
+    let prepared =
+        pi_app_core::prepare_prompt_run(&fixture.config(), CoreFixture::prompt_options(), &env)
+            .expect("prepare should succeed");
+    let mut controller = RuntimeController::new(prepared.runtime);
 
     let started = Instant::now();
-    session
-        .submit_prompt("hello".to_owned())
-        .await
-        .expect("first prompt should run");
-    session
-        .submit_prompt("second".to_owned())
-        .await
-        .expect("second prompt should run");
-    let elapsed = started.elapsed();
 
+    for prompt in ["hello", "second"] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+        controller
+            .submit_prompt(prompt.to_owned(), tx)
+            .expect("submit should succeed");
+
+        loop {
+            match rx.recv().await.expect("channel open") {
+                RuntimeTaskMessage::Finished { runtime, result } => {
+                    result.expect("prompt should succeed");
+                    controller.finish(runtime);
+                    break;
+                }
+                RuntimeTaskMessage::Event(_) | RuntimeTaskMessage::Crashed { .. } => {}
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
     println!("mock_runtime prompts=2 elapsed_ms={}", elapsed.as_millis());
     assert!(
         elapsed.as_millis() < 1_000,

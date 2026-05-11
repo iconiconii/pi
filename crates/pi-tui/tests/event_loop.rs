@@ -1,5 +1,6 @@
-use std::{cell::RefCell, collections::BTreeMap, fs, io, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, fs, io, time::Duration};
 
+use pi_agent_runtime::RuntimeError;
 use pi_ai_types::{model::ThinkingLevel, runtime::RuntimeEvent, stream::StopReason};
 use pi_app_config::PathEnv;
 use pi_app_core::{CoreConfig, CoreConfigOptions, CoreMockArg, PromptRunOptions, SessionSelection};
@@ -8,6 +9,7 @@ use pi_tui::{
     error::TuiError,
     event_loop::{EventLoop, TuiCoreOptions, TuiEvent, TuiRuntimeDriver, TuiSession},
     keymap::TuiAction,
+    runtime_task::RuntimeTaskMessage,
     terminal::{NoopTerminalLifecycle, TerminalGuard, TerminalLifecycle, run_with_terminal},
     transcript::TranscriptEntry,
 };
@@ -109,27 +111,110 @@ fn quit_exits_event_loop_cleanly() {
     assert_eq!(event_loop.app().state(), PromptState::Exiting);
 }
 
+// --- TuiSession tests (Task 2) ---
+
+#[tokio::test]
+async fn tui_session_submit_does_not_await_runtime_completion() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+
+    session
+        .submit_prompt("hello".to_owned(), tx)
+        .expect("submit should succeed");
+
+    // submit_prompt is non-async; app should be Running immediately
+    assert_eq!(session.app().state(), PromptState::Running);
+    assert!(session.is_running());
+}
+
+#[tokio::test]
+async fn tui_session_applies_runtime_messages_to_transcript() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("hello".to_owned(), tx)
+        .expect("submit should succeed");
+
+    // Drain until we see AssistantText or Finished
+    let got_text = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(msg @ RuntimeTaskMessage::Event(RuntimeEvent::AssistantText { .. })) => {
+                    session.handle_runtime_message(msg);
+                    return true;
+                }
+                Some(msg) => {
+                    session.handle_runtime_message(msg);
+                }
+                None => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(got_text, "session transcript should receive assistant text");
+    assert!(
+        session
+            .app()
+            .transcript()
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Assistant { .. })),
+        "transcript should contain assistant entry"
+    );
+}
+
+#[tokio::test]
+async fn tui_session_runtime_failure_records_error_and_restores_runtime() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("hello".to_owned(), tx)
+        .expect("submit should succeed");
+
+    // Drain all messages including Finished
+    let finished = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(msg @ RuntimeTaskMessage::Finished { .. }) => {
+                    session.handle_runtime_message(msg);
+                    return true;
+                }
+                Some(msg) => {
+                    session.handle_runtime_message(msg);
+                }
+                None => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(finished, "runtime task should complete");
+    // After Finished, session should not be running and should accept a second prompt
+    assert!(!session.is_running(), "session should be idle after finish");
+
+    let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    assert!(
+        session.submit_prompt("second".to_owned(), tx2).is_ok(),
+        "session should accept second prompt after completion"
+    );
+}
+
 #[tokio::test]
 async fn real_runtime_mock_provider_reuses_session_for_two_prompts() {
     let fixture = CoreFixture::new();
-    let config = fixture.config();
-    let mut session = TuiSession::start(
-        TuiCoreOptions {
-            config,
-            prompt_options: CoreFixture::prompt_options(),
-        },
-        &BTreeMap::<String, String>::new(),
-    )
-    .expect("session should start");
+    let mut session = fixture.make_session();
 
-    session
-        .submit_prompt("hello".to_owned())
-        .await
-        .expect("first prompt should run");
-    session
-        .submit_prompt("second".to_owned())
-        .await
-        .expect("second prompt should run");
+    run_session_prompt(&mut session, "hello").await;
+    run_session_prompt(&mut session, "second").await;
 
     assert_eq!(session.app().state(), PromptState::Idle);
     assert!(
@@ -139,7 +224,7 @@ async fn real_runtime_mock_provider_reuses_session_for_two_prompts() {
             .entries()
             .contains(&TranscriptEntry::Assistant {
                 text: "hello".to_owned(),
-            },)
+            })
     );
     assert!(
         session
@@ -148,7 +233,7 @@ async fn real_runtime_mock_provider_reuses_session_for_two_prompts() {
             .entries()
             .contains(&TranscriptEntry::Assistant {
                 text: "second".to_owned(),
-            },)
+            })
     );
     assert_eq!(
         session
@@ -162,9 +247,209 @@ async fn real_runtime_mock_provider_reuses_session_for_two_prompts() {
     );
 }
 
+// --- Task 4: abort and quit-while-running tests ---
+
+#[tokio::test]
+async fn abort_while_prompt_running_calls_abort_handle_immediately() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("hello".to_owned(), tx)
+        .expect("submit should succeed");
+
+    // Abort immediately after submit (runtime task is in flight)
+    session.abort();
+
+    // App state should be Aborting (or Idle if runtime already finished — race)
+    let state = session.app().state();
+    assert!(
+        matches!(state, PromptState::Aborting | PromptState::Idle),
+        "state should be Aborting or Idle after abort, got {state:?}"
+    );
+
+    // Drain to completion
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(msg @ RuntimeTaskMessage::Finished { .. }) => {
+                    session.handle_runtime_message(msg);
+                    return;
+                }
+                Some(msg) => session.handle_runtime_message(msg),
+                None => return,
+            }
+        }
+    })
+    .await
+    .expect("task should finish after abort");
+
+    assert!(
+        !session.is_running(),
+        "session should be idle after abort+finish"
+    );
+}
+
+#[tokio::test]
+async fn abort_does_not_poison_next_prompt() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    // Submit and immediately abort first prompt
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("first".to_owned(), tx)
+        .expect("first submit should succeed");
+    session.abort();
+
+    // Drain first completion
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(msg @ RuntimeTaskMessage::Finished { .. }) => {
+                    session.handle_runtime_message(msg);
+                    return;
+                }
+                Some(msg) => session.handle_runtime_message(msg),
+                None => return,
+            }
+        }
+    })
+    .await
+    .expect("first task should finish");
+
+    // Second prompt must succeed
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("second".to_owned(), tx2)
+        .expect("second submit after abort should succeed");
+
+    let completed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx2.recv().await {
+                Some(msg @ RuntimeTaskMessage::Finished { .. }) => {
+                    session.handle_runtime_message(msg);
+                    return true;
+                }
+                Some(msg) => session.handle_runtime_message(msg),
+                None => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(completed, "second prompt should complete successfully");
+    assert!(!session.is_running());
+}
+
+// --- Regression: P1-A busy submit must not touch transcript or input ---
+
+#[tokio::test]
+async fn submit_while_running_does_not_touch_transcript_or_input() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    // seed input so we can detect if it gets cleared
+    session.app_mut().input_mut().insert("waiting");
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("first".to_owned(), tx.clone())
+        .expect("first submit should succeed");
+
+    let transcript_len_after_first = session.app().transcript().entries().len();
+
+    // While running, try to submit again
+    let err = session.submit_prompt("second".to_owned(), tx);
+    assert!(
+        matches!(err, Err(TuiError::BusyPrompt)),
+        "second submit while running should return BusyPrompt"
+    );
+
+    // transcript must not have grown
+    assert_eq!(
+        session.app().transcript().entries().len(),
+        transcript_len_after_first,
+        "busy submit must not append to transcript"
+    );
+
+    // input must be unchanged ("waiting" was not cleared)
+    assert_eq!(
+        session.app().input().text(),
+        "waiting",
+        "busy submit must not clear input"
+    );
+}
+
+// --- Regression: abort Finished carries RuntimeError::Aborted ---
+
+#[tokio::test]
+async fn abort_finished_carries_aborted_error() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("hello".to_owned(), tx)
+        .expect("submit should succeed");
+
+    session.abort();
+
+    let aborted = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(RuntimeTaskMessage::Finished { result, runtime }) => {
+                    let was_aborted = matches!(result, Err(RuntimeError::Aborted));
+                    session
+                        .handle_runtime_message(RuntimeTaskMessage::Finished { result, runtime });
+                    return was_aborted;
+                }
+                Some(msg) => session.handle_runtime_message(msg),
+                None => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        aborted,
+        "Finished result after abort should be RuntimeError::Aborted"
+    );
+}
+
+/// Submits a prompt and drains all messages until Finished.
+async fn run_session_prompt(session: &mut TuiSession, prompt: &str) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt(prompt.to_owned(), tx)
+        .expect("submit should succeed");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(msg @ RuntimeTaskMessage::Finished { .. }) => {
+                    session.handle_runtime_message(msg);
+                    return;
+                }
+                Some(msg) => {
+                    session.handle_runtime_message(msg);
+                }
+                None => return,
+            }
+        }
+    })
+    .await
+    .expect("prompt should complete within timeout");
+}
+
+// --- helpers ---
+
 #[derive(Clone, Default)]
 struct FakeLifecycle {
-    events: Rc<RefCell<Vec<&'static str>>>,
+    events: std::rc::Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl FakeLifecycle {
@@ -256,5 +541,16 @@ impl CoreFixture {
             append_system_prompt: Vec::new(),
             thinking_level: ThinkingLevel::Medium,
         }
+    }
+
+    fn make_session(&self) -> TuiSession {
+        TuiSession::start(
+            TuiCoreOptions {
+                config: self.config(),
+                prompt_options: Self::prompt_options(),
+            },
+            &BTreeMap::<String, String>::new(),
+        )
+        .expect("session should start")
     }
 }

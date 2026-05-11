@@ -13,13 +13,16 @@ use pi_app_core::{
 };
 use pi_auth_config::ProcessEnv;
 use ratatui::{Terminal, backend::CrosstermBackend};
+use runtime_task::RuntimeTaskMessage;
 use terminal::{CrosstermTerminalLifecycle, TerminalGuard};
+use tokio::sync::mpsc;
 
 pub mod app;
 pub mod error;
 pub mod event_loop;
 pub mod input;
 pub mod keymap;
+pub mod runtime_task;
 pub mod terminal;
 pub mod transcript;
 pub mod view;
@@ -124,21 +127,52 @@ async fn run_terminal_session(session: &mut TuiSession) -> Result<(), TuiError> 
     let mut terminal = Terminal::new(backend)?;
     let keymap = Keymap::default();
 
+    let (runtime_tx, mut runtime_rx) = mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    let mut dirty = true;
+    let mut pending_exit = false;
+
     loop {
-        terminal.draw(|frame| view::render_app(frame, session.app()))?;
-
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
+        if dirty {
+            terminal.draw(|frame| view::render_app(frame, session.app()))?;
+            dirty = false;
         }
 
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
+        tokio::select! {
+            Some(message) = runtime_rx.recv() => {
+                let is_terminal = matches!(
+                    message,
+                    RuntimeTaskMessage::Finished { .. } | RuntimeTaskMessage::Crashed { .. }
+                );
+                session.handle_runtime_message(message);
+                if is_terminal && pending_exit {
+                    break;
+                }
+                dirty = true;
+            }
+            _ = tick.tick() => {
+                while event::poll(Duration::from_millis(0))? {
+                    let ev = event::read()?;
+                    match ev {
+                        Event::Key(key) if key.kind != KeyEventKind::Release => {
+                            if handle_key(session, &keymap, key, &runtime_tx, &mut pending_exit)
+                                && !session.is_running()
+                            {
+                                return Ok(());
+                                // running: abort and set pending_exit
+                            }
+                            dirty = true;
+                        }
+                        Event::Resize(..) => {
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
-        if handle_key(session, &keymap, key).await? {
+        if pending_exit && !session.is_running() {
             break;
         }
     }
@@ -146,14 +180,16 @@ async fn run_terminal_session(session: &mut TuiSession) -> Result<(), TuiError> 
     Ok(())
 }
 
-async fn handle_key(
+fn handle_key(
     session: &mut TuiSession,
     keymap: &Keymap,
     key: KeyEvent,
-) -> Result<bool, TuiError> {
+    runtime_tx: &mpsc::UnboundedSender<RuntimeTaskMessage>,
+    pending_exit: &mut bool,
+) -> bool {
     if let Some(key_id) = key_id(&key) {
         if let Some(action) = keymap.resolve(&key_id) {
-            return handle_action(session, action).await;
+            return handle_action(session, action, runtime_tx, pending_exit);
         }
     }
 
@@ -166,31 +202,40 @@ async fn handle_key(
         }
     }
 
-    Ok(false)
+    false
 }
 
-async fn handle_action(session: &mut TuiSession, action: TuiAction) -> Result<bool, TuiError> {
+fn handle_action(
+    session: &mut TuiSession,
+    action: TuiAction,
+    runtime_tx: &mpsc::UnboundedSender<RuntimeTaskMessage>,
+    pending_exit: &mut bool,
+) -> bool {
     match action {
         TuiAction::SubmitPrompt => {
             let prompt = session.app().input().text().to_owned();
-            if !prompt.is_empty() {
+            if !prompt.is_empty() && session.submit_prompt(prompt, runtime_tx.clone()).is_ok() {
                 session.app_mut().input_mut().clear();
-                session.submit_prompt(prompt).await?;
             }
-            Ok(false)
+            false
         }
         TuiAction::AbortPrompt => {
             session.abort();
-            session.app_mut().apply_action(action);
-            Ok(false)
+            false
         }
         TuiAction::Quit => {
-            session.app_mut().apply_action(action);
-            Ok(true)
+            if session.is_running() {
+                session.abort();
+                *pending_exit = true;
+                false
+            } else {
+                session.app_mut().apply_action(action);
+                true
+            }
         }
         other => {
             session.app_mut().apply_action(other);
-            Ok(false)
+            false
         }
     }
 }

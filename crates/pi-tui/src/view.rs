@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout},
@@ -40,28 +42,42 @@ pub fn render_app(frame: &mut Frame<'_>, app: &TuiApp) {
 }
 
 fn transcript_text(app: &TuiApp) -> String {
-    let lines = app
-        .transcript()
-        .entries()
-        .iter()
-        .map(format_entry)
-        .collect::<Vec<_>>();
-
-    if lines.is_empty() {
-        "No messages yet".to_owned()
-    } else {
-        lines.join("\n")
+    let entries = app.transcript().entries();
+    if entries.is_empty() {
+        return "No messages yet".to_owned();
     }
+
+    let mut text = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        write_entry(entry, &mut text);
+    }
+
+    text
 }
 
-fn format_entry(entry: &TranscriptEntry) -> String {
+fn write_entry(entry: &TranscriptEntry, output: &mut String) {
     match entry {
-        TranscriptEntry::User { text } => format!("You: {text}"),
-        TranscriptEntry::Assistant { text } => format!("Assistant: {text}"),
-        TranscriptEntry::Thinking { text } => format!("Thinking: {text}"),
-        TranscriptEntry::ToolCall { id, name } => format!("Tool call {name} ({id})"),
-        TranscriptEntry::ToolResult { id, text } => format!("Tool result {id}: {text}"),
-        TranscriptEntry::Error { message } => format!("Error: {message}"),
+        TranscriptEntry::User { text } => {
+            let _ = write!(output, "You: {text}");
+        }
+        TranscriptEntry::Assistant { text } => {
+            let _ = write!(output, "Assistant: {text}");
+        }
+        TranscriptEntry::Thinking { text } => {
+            let _ = write!(output, "Thinking: {text}");
+        }
+        TranscriptEntry::ToolCall { id, name } => {
+            let _ = write!(output, "Tool call {name} ({id})");
+        }
+        TranscriptEntry::ToolResult { id, text } => {
+            let _ = write!(output, "Tool result {id}: {text}");
+        }
+        TranscriptEntry::Error { message } => {
+            let _ = write!(output, "Error: {message}");
+        }
     }
 }
 
