@@ -3,9 +3,12 @@
 use std::path::Path;
 
 use pi_ai_types::runtime::RuntimeEvent;
+use pi_app_config::{AuthFile, SettingsFile};
 use pi_app_core::{
     AppCoreError, CoreConfig, CoreProviderArg, PromptRunOptions, SessionSelection,
-    append_runtime_model_change, list_core_sessions, list_supported_model_rows, prepare_prompt_run,
+    append_runtime_model_change, list_core_sessions, list_provider_setup_rows,
+    list_supported_model_rows, logout_provider, persist_default_model_for_provider,
+    prepare_prompt_run, save_provider_api_key,
 };
 use pi_auth_config::EnvProvider;
 use tokio::sync::mpsc::UnboundedSender;
@@ -13,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     TuiError,
     app::{AppCommand, SelectorItem, TuiApp},
+    auth_setup::AuthProviderRow,
     keymap::TuiAction,
     runtime_task::{RuntimeController, RuntimeTaskMessage},
     transcript::Transcript,
@@ -33,6 +37,20 @@ pub struct TuiSession {
     runtime: RuntimeController,
     config: CoreConfig,
     prompt_options: PromptRunOptions,
+    prompt_block: Option<PromptBlock>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum PromptBlock {
+    MissingOpenAiAuth,
+}
+
+impl PromptBlock {
+    const fn error(self) -> TuiError {
+        match self {
+            Self::MissingOpenAiAuth => TuiError::MissingOpenAiAuthForPrompt,
+        }
+    }
 }
 
 impl TuiSession {
@@ -57,6 +75,7 @@ impl TuiSession {
             runtime: RuntimeController::new(prepared.runtime),
             config: options.config,
             prompt_options,
+            prompt_block: None,
         })
     }
 
@@ -87,6 +106,10 @@ impl TuiSession {
         prompt: String,
         tx: UnboundedSender<RuntimeTaskMessage>,
     ) -> Result<(), TuiError> {
+        if let Some(block) = self.prompt_block {
+            return Err(block.error());
+        }
+
         self.runtime.submit_prompt(prompt.clone(), tx)?;
         self.app.begin_prompt(prompt);
         Ok(())
@@ -147,8 +170,12 @@ impl TuiSession {
     ///
     /// # Errors
     ///
-    /// Currently infallible, but returns `Result` to match selector command handling.
-    pub fn open_model_selector(&mut self) -> Result<(), TuiError> {
+    /// Returns a typed guidance error when no `OpenAI` auth source is configured.
+    pub fn open_model_selector(&mut self, env: &impl EnvProvider) -> Result<(), TuiError> {
+        if !self.has_openai_auth(env)? {
+            return Err(TuiError::MissingOpenAiAuthForModelSelection);
+        }
+
         let rows = list_supported_model_rows()
             .into_iter()
             .map(|model| {
@@ -166,6 +193,127 @@ impl TuiSession {
             .collect::<Vec<_>>();
 
         self.app.open_model_selector(rows);
+        Ok(())
+    }
+
+    /// Opens the provider login selector overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` while a prompt is running or core setup
+    /// metadata errors.
+    pub fn open_login_selector(&mut self, env: &impl EnvProvider) -> Result<(), TuiError> {
+        self.runtime.ensure_idle()?;
+        let rows = list_provider_setup_rows(&self.config, env)?
+            .into_iter()
+            .map(AuthProviderRow::from)
+            .collect::<Vec<_>>();
+        self.app.open_login_selector(rows);
+        Ok(())
+    }
+
+    /// Opens the provider logout selector overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` while a prompt is running or core setup
+    /// metadata errors.
+    pub fn open_logout_selector(&mut self, env: &impl EnvProvider) -> Result<(), TuiError> {
+        self.runtime.ensure_idle()?;
+        let rows = list_provider_setup_rows(&self.config, env)?
+            .into_iter()
+            .map(AuthProviderRow::from)
+            .collect::<Vec<_>>();
+        self.app.open_logout_selector(rows);
+        Ok(())
+    }
+
+    /// Opens API-key entry for a selected provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` while a prompt is running or a typed core
+    /// error for unsupported providers.
+    pub fn begin_api_key_entry(&mut self, provider_id: impl Into<String>) -> Result<(), TuiError> {
+        let provider_id = provider_id.into();
+        self.runtime.ensure_idle()?;
+        let row = list_provider_setup_rows(
+            &self.config,
+            &std::collections::BTreeMap::<String, String>::new(),
+        )?
+        .into_iter()
+        .find(|row| row.provider_id == provider_id)
+        .ok_or_else(|| AppCoreError::UnsupportedProviderSetup {
+            provider: provider_id.clone(),
+        })?;
+        self.app
+            .open_api_key_entry(provider_id, row.provider_display_name);
+        Ok(())
+    }
+
+    /// Saves a provider API key, reloads persisted config, and rebuilds the idle runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` while a prompt is running, provider setup
+    /// errors, config reload errors, or runtime preparation errors.
+    pub fn submit_api_key(
+        &mut self,
+        provider_id: impl Into<String>,
+        api_key: impl Into<String>,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        let provider_id = provider_id.into();
+        let api_key = api_key.into();
+        self.runtime.ensure_idle()?;
+        save_provider_api_key(&self.config, &provider_id, &api_key)?;
+        self.reload_persisted_config()?;
+        let default_model = self
+            .config
+            .settings
+            .default_model
+            .clone()
+            .unwrap_or_else(|| "gpt-5".to_owned());
+        self.rebuild_idle_runtime_for_model(provider_id, default_model, env)?;
+        self.app.close_auth_setup();
+        Ok(())
+    }
+
+    /// Removes stored provider auth and refreshes setup/runtime state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` while a prompt is running, provider setup
+    /// errors, config reload errors, or runtime preparation errors.
+    pub fn confirm_logout(
+        &mut self,
+        provider_id: impl Into<String>,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        let provider_id = provider_id.into();
+        self.runtime.ensure_idle()?;
+        let should_neutralize_runtime = provider_id == "openai" && self.uses_live_openai_runtime();
+        logout_provider(&self.config, &provider_id)?;
+        if should_neutralize_runtime {
+            self.prompt_block = Some(PromptBlock::MissingOpenAiAuth);
+            self.runtime
+                .block_idle(TuiError::MissingOpenAiAuthForPrompt.to_string())?;
+        }
+        self.reload_persisted_config()?;
+        if should_neutralize_runtime {
+            if self.has_openai_auth(env)? {
+                self.rebuild_idle_runtime_for_model(
+                    provider_id.clone(),
+                    self.app.model_id().to_owned(),
+                    env,
+                )?;
+            } else {
+                self.prompt_block = Some(PromptBlock::MissingOpenAiAuth);
+                self.runtime
+                    .block_idle(TuiError::MissingOpenAiAuthForPrompt.to_string())?;
+            }
+        }
+        self.app.close_auth_setup();
         Ok(())
     }
 
@@ -195,6 +343,7 @@ impl TuiSession {
 
         self.runtime.replace_idle(prepared.runtime)?;
         self.prompt_options = prompt_options;
+        self.prompt_block = None;
         self.app.set_model(model.provider.0, model.id);
         self.app.replace_transcript(transcript);
         let _ = self.app.close_selector();
@@ -221,6 +370,75 @@ impl TuiSession {
         if self.prompt_options.mock.is_some() {
             return Err(TuiError::ModelSelectionUnavailableForMock);
         }
+        if !self.has_openai_auth(env)? {
+            return Err(TuiError::MissingOpenAiAuthForModelSelection);
+        }
+
+        let prompt_options = PromptRunOptions {
+            provider: Some(CoreProviderArg::OpenAi),
+            mock: None,
+            model: Some(model_id.clone()),
+            ..self.prompt_options.clone()
+        };
+        let prepared = prepare_prompt_run(&self.config, prompt_options.clone(), env)?;
+        let previous_default_provider = self.config.settings.default_provider.clone();
+        let previous_default_model = self.config.settings.default_model.clone();
+        persist_default_model_for_provider(&self.config, &provider, &model_id)?;
+        self.reload_persisted_config()?;
+        let mut prepared = prepared;
+        if let Err(error) = append_runtime_model_change(&mut prepared.runtime) {
+            SettingsFile::update_defaults(
+                self.config.paths.settings_path(),
+                previous_default_provider.as_deref(),
+                previous_default_model.as_deref(),
+            )
+            .map_err(AppCoreError::from)?;
+            self.reload_persisted_config()?;
+            return Err(error.into());
+        }
+        let model = prepared.runtime.model().clone();
+        let prompt_options =
+            prompt_options_for_prepared_session(prompt_options, prepared.session_path.as_deref());
+
+        self.runtime.replace_idle(prepared.runtime)?;
+        self.prompt_options = prompt_options;
+        self.prompt_block = None;
+        self.app.set_model(model.provider.0, model.id);
+        let _ = self.app.close_selector();
+        Ok(())
+    }
+
+    fn reload_persisted_config(&mut self) -> Result<(), TuiError> {
+        self.config.settings = SettingsFile::load(self.config.paths.settings_path())
+            .map_err(AppCoreError::from)?
+            .headless;
+        self.config.openai_auth_file = AuthFile::load(self.config.paths.auth_path())
+            .map_err(AppCoreError::from)?
+            .into_openai();
+        Ok(())
+    }
+
+    fn has_openai_auth(&self, env: &impl EnvProvider) -> Result<bool, TuiError> {
+        Ok(list_provider_setup_rows(&self.config, env)?
+            .into_iter()
+            .any(|row| row.provider_id == "openai" && row.selected_auth_source.is_some()))
+    }
+
+    fn uses_live_openai_runtime(&self) -> bool {
+        self.prompt_options.mock.is_none() && self.app.provider_id() == "openai"
+    }
+
+    fn rebuild_idle_runtime_for_model(
+        &mut self,
+        provider_id: String,
+        model_id: String,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        if provider_id != "openai" {
+            return Err(TuiError::UnsupportedModelProvider {
+                provider: provider_id,
+            });
+        }
 
         let prompt_options = PromptRunOptions {
             provider: Some(CoreProviderArg::OpenAi),
@@ -228,16 +446,15 @@ impl TuiSession {
             model: Some(model_id),
             ..self.prompt_options.clone()
         };
-        let mut prepared = prepare_prompt_run(&self.config, prompt_options.clone(), env)?;
-        append_runtime_model_change(&mut prepared.runtime)?;
+        let prepared = prepare_prompt_run(&self.config, prompt_options.clone(), env)?;
         let model = prepared.runtime.model().clone();
         let prompt_options =
             prompt_options_for_prepared_session(prompt_options, prepared.session_path.as_deref());
 
         self.runtime.replace_idle(prepared.runtime)?;
         self.prompt_options = prompt_options;
+        self.prompt_block = None;
         self.app.set_model(model.provider.0, model.id);
-        let _ = self.app.close_selector();
         Ok(())
     }
 }

@@ -12,7 +12,7 @@ use pi_app_config::PathEnv;
 use pi_app_core::{
     CoreConfig, CoreConfigOptions, CoreMockArg, CoreProviderArg, PromptRunOptions, SessionSelection,
 };
-use pi_auth_config::ProcessEnv;
+use pi_auth_config::{EnvProvider, ProcessEnv};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use runtime_task::RuntimeTaskMessage;
 use terminal::{CrosstermTerminalLifecycle, TerminalGuard};
@@ -235,11 +235,25 @@ fn handle_action(
     runtime_tx: &mpsc::UnboundedSender<RuntimeTaskMessage>,
     pending_exit: &mut bool,
 ) -> bool {
+    handle_action_with_env(session, action, runtime_tx, pending_exit, &ProcessEnv)
+}
+
+fn handle_action_with_env(
+    session: &mut TuiSession,
+    action: TuiAction,
+    runtime_tx: &mpsc::UnboundedSender<RuntimeTaskMessage>,
+    pending_exit: &mut bool,
+    env: &impl EnvProvider,
+) -> bool {
     match action {
         TuiAction::SubmitPrompt => {
             let prompt = session.app().input().text().to_owned();
-            if !prompt.is_empty() && session.submit_prompt(prompt, runtime_tx.clone()).is_ok() {
-                session.app_mut().input_mut().clear();
+            if !prompt.is_empty() {
+                match session.submit_prompt(prompt, runtime_tx.clone()) {
+                    Ok(()) => session.app_mut().input_mut().clear(),
+                    Err(TuiError::BusyPrompt) => {}
+                    Err(error) => session.app_mut().fail_prompt(error.to_string()),
+                }
             }
             false
         }
@@ -264,17 +278,35 @@ fn handle_action(
             false
         }
         TuiAction::OpenModelSelector => {
-            if let Err(error) = session.open_model_selector() {
+            if let Err(error) = session.open_model_selector(env) {
                 session.app_mut().fail_prompt(error.to_string());
+            }
+            false
+        }
+        TuiAction::OpenLogin => {
+            match session.open_login_selector(env) {
+                Ok(()) | Err(TuiError::BusyPrompt) => {}
+                Err(error) => session.app_mut().fail_prompt(error.to_string()),
+            }
+            false
+        }
+        TuiAction::OpenLogout => {
+            match session.open_logout_selector(env) {
+                Ok(()) | Err(TuiError::BusyPrompt) => {}
+                Err(error) => session.app_mut().fail_prompt(error.to_string()),
             }
             false
         }
         TuiAction::SelectorConfirm => {
             if session.app().auth_setup_overlay().is_some() {
-                let _ = session.app_mut().apply_action(TuiAction::SelectorConfirm);
+                handle_auth_selector_confirm(session, env);
             } else {
-                handle_selector_confirm(session);
+                handle_selector_confirm(session, env);
             }
+            false
+        }
+        TuiAction::AuthSubmit => {
+            handle_auth_submit(session, env);
             false
         }
         other => {
@@ -284,7 +316,47 @@ fn handle_action(
     }
 }
 
-fn handle_selector_confirm(session: &mut TuiSession) {
+fn handle_auth_selector_confirm(session: &mut TuiSession, env: &impl EnvProvider) {
+    let Some(overlay) = session.app().auth_setup_overlay() else {
+        return;
+    };
+    let Some(provider_id) = session.app().selected_auth_provider_id() else {
+        return;
+    };
+
+    match overlay {
+        auth_setup::AuthSetupOverlay::ProviderSelector(_) => {
+            match session.begin_api_key_entry(provider_id) {
+                Ok(()) | Err(TuiError::BusyPrompt) => {}
+                Err(error) => session.app_mut().fail_prompt(error.to_string()),
+            }
+        }
+        auth_setup::AuthSetupOverlay::LogoutSelector(_) => {
+            match session.confirm_logout(provider_id, env) {
+                Ok(()) | Err(TuiError::BusyPrompt) => {}
+                Err(error) => session.app_mut().fail_prompt(error.to_string()),
+            }
+        }
+        auth_setup::AuthSetupOverlay::ApiKeyEntry { .. } => {}
+    }
+}
+
+fn handle_auth_submit(session: &mut TuiSession, env: &impl EnvProvider) {
+    let Some(AppCommand::SubmitApiKey {
+        provider_id,
+        api_key,
+    }) = session.app_mut().apply_action(TuiAction::AuthSubmit)
+    else {
+        return;
+    };
+
+    match session.submit_api_key(provider_id, api_key, env) {
+        Ok(()) | Err(TuiError::BusyPrompt) => {}
+        Err(error) => session.app_mut().fail_prompt(error.to_string()),
+    }
+}
+
+fn handle_selector_confirm(session: &mut TuiSession, env: &impl EnvProvider) {
     let Some(command) = session.app().selected_selector_command() else {
         return;
     };
@@ -293,14 +365,14 @@ fn handle_selector_confirm(session: &mut TuiSession) {
         AppCommand::ConfirmSelector {
             kind: SelectorKind::Session,
             value,
-        } => match session.confirm_session_selection(value, &ProcessEnv) {
+        } => match session.confirm_session_selection(value, env) {
             Ok(()) | Err(TuiError::BusyPrompt) => {}
             Err(error) => session.app_mut().fail_prompt(error.to_string()),
         },
         AppCommand::ConfirmSelector {
             kind: SelectorKind::Model,
             value,
-        } => match session.confirm_model_selection(value, &ProcessEnv) {
+        } => match session.confirm_model_selection(value, env) {
             Ok(()) | Err(TuiError::BusyPrompt) => {}
             Err(error) => session.app_mut().fail_prompt(error.to_string()),
         },
@@ -359,4 +431,363 @@ fn modifier_prefix(modifiers: KeyModifiers) -> String {
         prefix.push_str("shift+");
     }
     prefix
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::PathBuf};
+
+    use pi_app_config::PathEnv;
+    use pi_app_core::{
+        CoreConfig, CoreConfigOptions, CoreMockArg, CoreProviderArg, PromptRunOptions,
+        SessionSelection,
+    };
+    use tempfile::TempDir;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::auth_setup::{AuthSetupMode, AuthSetupOverlay};
+
+    #[test]
+    fn action_open_login_opens_provider_selector() {
+        let fixture = CoreFixture::new();
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let env = BTreeMap::<String, String>::new();
+
+        let should_exit = handle_action_with_env(
+            &mut session,
+            TuiAction::OpenLogin,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert!(!should_exit);
+        assert!(matches!(
+            session.app().auth_setup_overlay(),
+            Some(AuthSetupOverlay::ProviderSelector(_))
+        ));
+    }
+
+    #[test]
+    fn action_confirm_login_provider_opens_api_key_entry_without_writing_files() {
+        let fixture = CoreFixture::new();
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let env = BTreeMap::<String, String>::new();
+
+        handle_action_with_env(
+            &mut session,
+            TuiAction::OpenLogin,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+        handle_action_with_env(
+            &mut session,
+            TuiAction::SelectorConfirm,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert!(matches!(
+            session
+                .app()
+                .auth_setup_overlay()
+                .map(AuthSetupOverlay::mode),
+            Some(AuthSetupMode::ApiKeyEntry { .. })
+        ));
+        assert!(!fixture.auth_path().exists());
+        assert!(!fixture.settings_path().exists());
+    }
+
+    #[test]
+    fn action_auth_submit_writes_auth_settings_and_closes_overlay() {
+        let fixture = CoreFixture::new();
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let env = BTreeMap::<String, String>::new();
+
+        handle_action_with_env(
+            &mut session,
+            TuiAction::OpenLogin,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+        handle_action_with_env(
+            &mut session,
+            TuiAction::SelectorConfirm,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+        for character in "test-lib-submit-key".chars() {
+            session.app_mut().push_auth_secret_char(character);
+        }
+        handle_action_with_env(
+            &mut session,
+            TuiAction::AuthSubmit,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert!(session.app().auth_setup_overlay().is_none());
+        assert_eq!(
+            read_json(fixture.auth_path())["openai"]["key"],
+            "test-lib-submit-key"
+        );
+        let settings = read_json(fixture.settings_path());
+        assert_eq!(settings["defaultProvider"], "openai");
+        assert_eq!(settings["defaultModel"], "gpt-5");
+    }
+
+    #[tokio::test]
+    async fn busy_action_auth_submit_keeps_api_key_overlay_and_does_not_write_files() {
+        let fixture = CoreFixture::new();
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let env = BTreeMap::<String, String>::new();
+
+        session
+            .begin_api_key_entry("openai")
+            .expect("api key entry should open");
+        for character in "test-lib-busy-submit-key".chars() {
+            session.app_mut().push_auth_secret_char(character);
+        }
+        session
+            .submit_prompt("running".to_owned(), runtime_tx.clone())
+            .expect("prompt should start");
+
+        handle_action_with_env(
+            &mut session,
+            TuiAction::AuthSubmit,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert!(matches!(
+            session
+                .app()
+                .auth_setup_overlay()
+                .map(AuthSetupOverlay::mode),
+            Some(AuthSetupMode::ApiKeyEntry { .. })
+        ));
+        assert!(!fixture.auth_path().exists());
+        assert!(!fixture.settings_path().exists());
+    }
+
+    #[test]
+    fn action_logout_confirm_removes_stored_auth() {
+        let fixture = CoreFixture::new();
+        fs::write(
+            fixture.auth_path(),
+            r#"{"openai":{"type":"api_key","key":"test-stored-key"}}"#,
+        )
+        .expect("seed auth");
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let env = BTreeMap::<String, String>::new();
+
+        handle_action_with_env(
+            &mut session,
+            TuiAction::OpenLogout,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+        handle_action_with_env(
+            &mut session,
+            TuiAction::SelectorConfirm,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert!(session.app().auth_setup_overlay().is_none());
+        assert!(read_json(fixture.auth_path()).get("openai").is_none());
+    }
+
+    #[tokio::test]
+    async fn busy_action_logout_confirm_keeps_overlay_and_does_not_write_files() {
+        let fixture = CoreFixture::new();
+        fs::write(
+            fixture.auth_path(),
+            r#"{"openai":{"type":"api_key","key":"test-stored-key"}}"#,
+        )
+        .expect("seed auth");
+        let auth_before = fs::read_to_string(fixture.auth_path()).expect("read auth");
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let env = BTreeMap::<String, String>::new();
+
+        handle_action_with_env(
+            &mut session,
+            TuiAction::OpenLogout,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+        session
+            .submit_prompt("running".to_owned(), runtime_tx.clone())
+            .expect("prompt should start");
+        handle_action_with_env(
+            &mut session,
+            TuiAction::SelectorConfirm,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert!(matches!(
+            session.app().auth_setup_overlay(),
+            Some(AuthSetupOverlay::LogoutSelector(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(fixture.auth_path()).expect("read auth"),
+            auth_before
+        );
+    }
+
+    #[test]
+    fn submit_prompt_error_renders_guidance_and_keeps_input() {
+        let fixture = CoreFixture::new();
+        fixture.write_openai_auth_file("test-stored-key", "http://127.0.0.1:1/v1");
+        let mut session = fixture.make_live_session(&BTreeMap::<String, String>::new());
+        let env = BTreeMap::<String, String>::new();
+        session
+            .confirm_logout("openai", &env)
+            .expect("logout should block missing auth");
+        session.app_mut().input_mut().insert("after logout");
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+
+        handle_action_with_env(
+            &mut session,
+            TuiAction::SubmitPrompt,
+            &runtime_tx,
+            &mut pending_exit,
+            &env,
+        );
+
+        assert_eq!(session.app().input().text(), "after logout");
+        assert!(session.app().transcript().entries().iter().any(|entry| {
+            matches!(
+                entry,
+                crate::transcript::TranscriptEntry::Error { message }
+                    if message.contains("OpenAI authentication is required before sending a prompt")
+            )
+        }));
+    }
+
+    struct CoreFixture {
+        temp: TempDir,
+    }
+
+    impl CoreFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("create temp dir");
+            fs::create_dir(temp.path().join("agent")).expect("create agent dir");
+            fs::create_dir(temp.path().join("project")).expect("create project dir");
+            Self { temp }
+        }
+
+        fn config(&self) -> CoreConfig {
+            CoreConfig::load(CoreConfigOptions {
+                cwd: Some(self.temp.path().join("project")),
+                session_dir: None,
+                path_env: PathEnv::from_map([
+                    ("HOME", self.temp.path().to_string_lossy()),
+                    (
+                        "PI_CODING_AGENT_DIR",
+                        self.temp.path().join("agent").to_string_lossy(),
+                    ),
+                ]),
+            })
+            .expect("load config")
+        }
+
+        fn make_session(&self) -> TuiSession {
+            TuiSession::start(
+                TuiCoreOptions {
+                    config: self.config(),
+                    prompt_options: PromptRunOptions {
+                        provider: None,
+                        mock: Some(CoreMockArg::OpenAiText),
+                        model: None,
+                        session_selection: SessionSelection::New,
+                        no_context_files: true,
+                        no_tools: true,
+                        no_builtin_tools: false,
+                        tool_allowlist: None,
+                        system_prompt: None,
+                        append_system_prompt: Vec::new(),
+                        thinking_level: ThinkingLevel::Medium,
+                    },
+                },
+                &BTreeMap::<String, String>::new(),
+            )
+            .expect("session should start")
+        }
+
+        fn make_live_session(&self, env: &BTreeMap<String, String>) -> TuiSession {
+            TuiSession::start(
+                TuiCoreOptions {
+                    config: self.config(),
+                    prompt_options: PromptRunOptions {
+                        provider: Some(CoreProviderArg::OpenAi),
+                        mock: None,
+                        model: Some("gpt-5".to_owned()),
+                        session_selection: SessionSelection::New,
+                        no_context_files: true,
+                        no_tools: true,
+                        no_builtin_tools: false,
+                        tool_allowlist: None,
+                        system_prompt: None,
+                        append_system_prompt: Vec::new(),
+                        thinking_level: ThinkingLevel::Medium,
+                    },
+                },
+                env,
+            )
+            .expect("live session should start")
+        }
+
+        fn auth_path(&self) -> PathBuf {
+            self.config().paths.auth_path().to_owned()
+        }
+
+        fn settings_path(&self) -> PathBuf {
+            self.config().paths.settings_path().to_owned()
+        }
+
+        fn write_openai_auth_file(&self, key: &str, base_url: &str) {
+            fs::write(
+                self.auth_path(),
+                serde_json::json!({
+                    "openai": {
+                        "type": "api_key",
+                        "key": key,
+                        "baseUrl": base_url,
+                    }
+                })
+                .to_string(),
+            )
+            .expect("write auth file");
+        }
+    }
+
+    fn read_json(path: PathBuf) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("read JSON")).expect("parse JSON")
+    }
 }

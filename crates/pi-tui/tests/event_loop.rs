@@ -1,5 +1,8 @@
 use std::{cell::RefCell, collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use pi_agent_runtime::RuntimeError;
 use pi_ai_test_support::openai_text_stream;
 use pi_ai_types::{
@@ -17,13 +20,16 @@ use pi_app_core::{
 use pi_session::{SessionEntry, SessionHeader, SessionStore, list_sessions};
 use pi_tui::{
     app::{PromptState, SelectorItem, TuiApp},
+    auth_setup::{AuthProviderRow, AuthSetupMode, AuthSetupOverlay},
     error::TuiError,
     event_loop::{EventLoop, TuiCoreOptions, TuiEvent, TuiRuntimeDriver, TuiSession},
     keymap::TuiAction,
     runtime_task::RuntimeTaskMessage,
     terminal::{NoopTerminalLifecycle, TerminalGuard, TerminalLifecycle, run_with_terminal},
     transcript::TranscriptEntry,
+    view::render_app,
 };
+use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -125,6 +131,26 @@ fn quit_exits_event_loop_cleanly() {
 
     assert!(event_loop.should_exit());
     assert_eq!(event_loop.app().state(), PromptState::Exiting);
+}
+
+#[test]
+fn generic_event_loop_ignored_auth_confirm_keeps_overlay_open() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.open_login_selector(vec![AuthProviderRow::new(
+        "openai",
+        "OpenAI",
+        "unconfigured",
+        "3 models",
+    )]);
+    let driver = FakeRuntimeDriver::default();
+    let mut event_loop = EventLoop::new(app, driver);
+
+    event_loop.handle_event(TuiEvent::Action(TuiAction::SelectorConfirm));
+
+    assert!(matches!(
+        event_loop.app().auth_setup_overlay(),
+        Some(AuthSetupOverlay::ProviderSelector(_))
+    ));
 }
 
 // --- TuiSession tests (Task 2) ---
@@ -646,9 +672,10 @@ async fn model_selector_rejects_switch_while_running() {
 fn model_selector_rows_contain_openai_catalog_and_filter_by_provider_model_display() {
     let fixture = CoreFixture::new();
     let mut session = fixture.make_session();
+    let env = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-model-selector".to_owned())]);
 
     session
-        .open_model_selector()
+        .open_model_selector(&env)
         .expect("model selector should open");
 
     let overlay = session
@@ -694,7 +721,7 @@ fn model_selector_rows_contain_openai_catalog_and_filter_by_provider_model_displ
     assert_eq!(filtered, vec!["openai/gpt-5-mini"]);
 
     session
-        .open_model_selector()
+        .open_model_selector(&env)
         .expect("model selector should reopen");
     for character in "OpenAI".chars() {
         session.app_mut().push_selector_query_char(character);
@@ -709,6 +736,22 @@ fn model_selector_rows_contain_openai_catalog_and_filter_by_provider_model_displ
             .is_empty(),
         "provider display name should be searchable"
     );
+}
+
+#[test]
+fn model_selector_without_openai_auth_returns_login_guidance_error() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+
+    let result = session.open_model_selector(&env);
+
+    assert!(matches!(
+        result,
+        Err(TuiError::MissingOpenAiAuthForModelSelection)
+    ));
+    assert!(session.app().selector_overlay().is_none());
+    assert!(session.app().auth_setup_overlay().is_none());
 }
 
 #[tokio::test]
@@ -834,6 +877,480 @@ async fn confirming_model_selector_updates_next_prompt_model() {
     );
 }
 
+#[tokio::test]
+async fn failed_model_selection_does_not_persist_default_model_settings() {
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("failed-model-switch-session");
+    let env = BTreeMap::from([
+        ("OPENAI_API_KEY".to_owned(), "sk-model-failure".to_owned()),
+        ("OPENAI_BASE_URL".to_owned(), "not a url".to_owned()),
+    ]);
+    let mut session = fixture.make_live_session_with_selection(
+        SessionSelection::Open(session_path.to_string_lossy().into_owned()),
+        &BTreeMap::from([
+            ("OPENAI_API_KEY".to_owned(), "sk-startup".to_owned()),
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "http://127.0.0.1:1/v1".to_owned(),
+            ),
+        ]),
+    );
+
+    session
+        .app_mut()
+        .open_model_selector(vec![SelectorItem::new("openai/gpt-5-mini", "GPT-5 Mini")]);
+
+    let result = session.confirm_model_selection("openai/gpt-5-mini", &env);
+
+    assert!(result.is_err());
+    assert!(
+        !fixture.settings_path().exists(),
+        "failed model selection must not write default settings"
+    );
+    assert_eq!(session.app().provider_id(), "openai");
+    assert_eq!(session.app().model_id(), "gpt-5");
+    assert!(
+        session.app().selector_overlay().is_some(),
+        "failed model selection should leave selector open"
+    );
+}
+
+#[tokio::test]
+async fn settings_write_failure_does_not_append_model_change() {
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("settings-write-failure-model-switch");
+    let env = BTreeMap::from([
+        (
+            "OPENAI_API_KEY".to_owned(),
+            "sk-settings-failure".to_owned(),
+        ),
+        (
+            "OPENAI_BASE_URL".to_owned(),
+            "http://127.0.0.1:1/v1".to_owned(),
+        ),
+    ]);
+    let mut session = fixture.make_live_session_with_selection(
+        SessionSelection::Open(session_path.to_string_lossy().into_owned()),
+        &env,
+    );
+    fs::create_dir(fixture.settings_path()).expect("block settings writes with a directory");
+
+    session
+        .app_mut()
+        .open_model_selector(vec![SelectorItem::new("openai/gpt-5-mini", "GPT-5 Mini")]);
+
+    let result = session.confirm_model_selection("openai/gpt-5-mini", &env);
+
+    assert!(result.is_err());
+    assert!(
+        !SessionStore::open(&session_path)
+            .expect("open session")
+            .entries()
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                SessionEntry::ModelChange(model_change)
+                    if model_change.provider == "openai"
+                        && model_change.model_id == "gpt-5-mini"
+            )),
+        "settings write failure must not append model_change"
+    );
+    assert_eq!(session.app().provider_id(), "openai");
+    assert_eq!(session.app().model_id(), "gpt-5");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_change_append_failure_rolls_back_default_model_settings() {
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("append-failure-model-switch");
+    fs::write(
+        fixture.settings_path(),
+        r#"{"defaultProvider":"openai","defaultModel":"gpt-5"}"#,
+    )
+    .expect("seed settings");
+    let env = BTreeMap::from([
+        ("OPENAI_API_KEY".to_owned(), "sk-append-failure".to_owned()),
+        (
+            "OPENAI_BASE_URL".to_owned(),
+            "http://127.0.0.1:1/v1".to_owned(),
+        ),
+    ]);
+    let mut session = fixture.make_live_session_with_selection(
+        SessionSelection::Open(session_path.to_string_lossy().into_owned()),
+        &env,
+    );
+    let mut permissions = fs::metadata(&session_path)
+        .expect("session metadata")
+        .permissions();
+    permissions.set_mode(0o400);
+    fs::set_permissions(&session_path, permissions).expect("make session read-only");
+
+    session
+        .app_mut()
+        .open_model_selector(vec![SelectorItem::new("openai/gpt-5-mini", "GPT-5 Mini")]);
+
+    let result = session.confirm_model_selection("openai/gpt-5-mini", &env);
+
+    assert!(result.is_err());
+    let settings = read_json(fixture.settings_path());
+    assert_eq!(settings["defaultProvider"], json!("openai"));
+    assert_eq!(settings["defaultModel"], json!("gpt-5"));
+    assert!(
+        !SessionStore::open(&session_path)
+            .expect("open session")
+            .entries()
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                SessionEntry::ModelChange(model_change)
+                    if model_change.provider == "openai"
+                        && model_change.model_id == "gpt-5-mini"
+            )),
+        "append failure must not leave model_change in the session"
+    );
+    assert_eq!(session.app().provider_id(), "openai");
+    assert_eq!(session.app().model_id(), "gpt-5");
+}
+
+#[tokio::test]
+async fn logout_without_env_auth_blocks_old_auth_file_runtime() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header_exists("authorization"))
+        .respond_with(sse_response(openai_text_stream()))
+        .mount(&server)
+        .await;
+
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("logout-blocks-auth-file-runtime");
+    fixture.write_openai_auth_file("sk-auth-file-only", &format!("{}/v1", server.uri()));
+    let env = BTreeMap::<String, String>::new();
+    let mut session = fixture.make_live_session_with_selection(
+        SessionSelection::Open(session_path.to_string_lossy().into_owned()),
+        &env,
+    );
+
+    session
+        .confirm_logout("openai", &env)
+        .expect("logout should remove auth file");
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let result = session.submit_prompt("after logout".to_owned(), tx);
+
+    assert!(matches!(result, Err(TuiError::MissingOpenAiAuthForPrompt)));
+    assert!(
+        received_json_requests(&server).await.is_empty(),
+        "prompt after logout must not reuse old auth-file OpenAI client"
+    );
+}
+
+#[tokio::test]
+async fn logout_rebuild_failure_blocks_old_auth_file_runtime() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header_exists("authorization"))
+        .respond_with(sse_response(openai_text_stream()))
+        .mount(&server)
+        .await;
+
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("logout-rebuild-failure-blocks-runtime");
+    fixture.write_openai_auth_file("sk-auth-file-only", &format!("{}/v1", server.uri()));
+    let start_env = BTreeMap::<String, String>::new();
+    let mut session = fixture.make_live_session_with_selection(
+        SessionSelection::Open(session_path.to_string_lossy().into_owned()),
+        &start_env,
+    );
+    let invalid_env = BTreeMap::from([
+        (
+            "OPENAI_API_KEY".to_owned(),
+            "sk-env-after-logout".to_owned(),
+        ),
+        ("OPENAI_BASE_URL".to_owned(), "not a url".to_owned()),
+    ]);
+
+    let logout_result = session.confirm_logout("openai", &invalid_env);
+
+    assert!(logout_result.is_err());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let prompt_result = session.submit_prompt("after failed rebuild".to_owned(), tx);
+    assert!(matches!(
+        prompt_result,
+        Err(TuiError::MissingOpenAiAuthForPrompt)
+    ));
+    assert!(
+        received_json_requests(&server).await.is_empty(),
+        "prompt after failed logout rebuild must not reuse old auth-file OpenAI client"
+    );
+}
+
+#[test]
+fn login_selector_lists_openai_auth_status() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+
+    session
+        .open_login_selector(&env)
+        .expect("login selector should open");
+
+    let overlay = session
+        .app()
+        .auth_setup_overlay()
+        .expect("login overlay should be visible");
+    let AuthSetupOverlay::ProviderSelector(state) = overlay else {
+        panic!("expected provider selector overlay, got {overlay:?}");
+    };
+    let rows = state
+        .items()
+        .iter()
+        .map(AuthProviderRow::display_line)
+        .collect::<Vec<_>>();
+
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("OpenAI"));
+    assert!(rows[0].contains("unconfigured"));
+    assert!(rows[0].contains("prompt models"));
+}
+
+#[tokio::test]
+async fn opening_login_selector_while_running_is_busy_and_does_not_open_overlay() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+    session.app_mut().input_mut().insert("draft");
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("original".to_owned(), tx)
+        .expect("submit should succeed");
+    let transcript_len_after_submit = session.app().transcript().entries().len();
+
+    let result = session.open_login_selector(&env);
+
+    assert!(matches!(result, Err(TuiError::BusyPrompt)));
+    assert!(session.app().auth_setup_overlay().is_none());
+    assert!(session.app().selector_overlay().is_none());
+    assert_eq!(session.app().input().text(), "draft");
+    assert_eq!(
+        session.app().transcript().entries().len(),
+        transcript_len_after_submit
+    );
+    assert!(session.is_running());
+
+    drain_session_prompt(&mut session, &mut rx).await;
+}
+
+#[tokio::test]
+async fn opening_logout_selector_while_running_is_busy_and_does_not_open_overlay() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+    session.app_mut().input_mut().insert("draft");
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("original".to_owned(), tx)
+        .expect("submit should succeed");
+    let transcript_len_after_submit = session.app().transcript().entries().len();
+
+    let result = session.open_logout_selector(&env);
+
+    assert!(matches!(result, Err(TuiError::BusyPrompt)));
+    assert!(session.app().auth_setup_overlay().is_none());
+    assert!(session.app().selector_overlay().is_none());
+    assert_eq!(session.app().input().text(), "draft");
+    assert_eq!(
+        session.app().transcript().entries().len(),
+        transcript_len_after_submit
+    );
+    assert!(session.is_running());
+
+    drain_session_prompt(&mut session, &mut rx).await;
+}
+
+#[test]
+fn login_save_persists_auth_and_default_model() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+    let sentinel = "sk-task5-login-save-sentinel";
+
+    session
+        .open_login_selector(&env)
+        .expect("login selector should open");
+    session
+        .begin_api_key_entry("openai")
+        .expect("api key entry should open");
+    session
+        .submit_api_key("openai", sentinel, &env)
+        .expect("api key save should succeed");
+
+    let auth = read_json(fixture.auth_path());
+    assert_eq!(auth["openai"]["type"], json!("api_key"));
+    assert_eq!(auth["openai"]["key"], json!(sentinel));
+
+    let settings = read_json(fixture.settings_path());
+    assert_eq!(settings["defaultProvider"], json!("openai"));
+    assert_eq!(settings["defaultModel"], json!("gpt-5"));
+    assert_eq!(session.app().provider_id(), "openai");
+    assert_eq!(session.app().model_id(), "gpt-5");
+}
+
+#[test]
+fn login_cancel_does_not_mutate_auth_settings_or_prompt_input() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+    let sentinel = "sk-task5-cancel-sentinel";
+    session.app_mut().input_mut().insert("draft prompt");
+
+    session
+        .open_login_selector(&env)
+        .expect("login selector should open");
+    session
+        .begin_api_key_entry("openai")
+        .expect("api key entry should open");
+    for character in sentinel.chars() {
+        session.app_mut().push_auth_secret_char(character);
+    }
+    let _ = session.app_mut().apply_action(TuiAction::AuthCancel);
+
+    assert!(!fixture.auth_path().exists());
+    assert!(!fixture.settings_path().exists());
+    assert_eq!(session.app().input().text(), "draft prompt");
+    assert!(session.app().auth_setup_overlay().is_none());
+}
+
+#[test]
+fn logout_removes_stored_auth_but_reports_env_auth_still_active() {
+    let fixture = CoreFixture::new();
+    fs::write(
+        fixture.auth_path(),
+        r#"{"openai":{"type":"api_key","key":"sk-stored-task5"}}"#,
+    )
+    .expect("seed auth file");
+    let mut session = fixture.make_session();
+    let env = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-env-task5".to_owned())]);
+
+    session
+        .confirm_logout("openai", &env)
+        .expect("logout should succeed");
+    session
+        .open_logout_selector(&env)
+        .expect("logout selector should reopen");
+
+    let auth = read_json(fixture.auth_path());
+    assert!(auth.get("openai").is_none());
+
+    let overlay = session
+        .app()
+        .auth_setup_overlay()
+        .expect("logout overlay should be visible");
+    let AuthSetupOverlay::LogoutSelector(state) = overlay else {
+        panic!("expected logout selector overlay, got {overlay:?}");
+    };
+    let row = state
+        .items()
+        .first()
+        .expect("OpenAI row should remain listed");
+    let display = row.display_line();
+    assert!(display.contains("OpenAI"));
+    assert!(display.contains("env: OPENAI_API_KEY"));
+}
+
+#[tokio::test]
+async fn login_while_running_is_busy_and_does_not_close_overlay_or_write_files() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+    let sentinel = "sk-task5-busy-login-sentinel";
+    session.app_mut().input_mut().insert("draft");
+    session
+        .begin_api_key_entry("openai")
+        .expect("api key entry should open");
+    for character in sentinel.chars() {
+        session.app_mut().push_auth_secret_char(character);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("original".to_owned(), tx)
+        .expect("submit should succeed");
+    let transcript_len_after_submit = session.app().transcript().entries().len();
+
+    let result = session.submit_api_key("openai", sentinel, &env);
+
+    assert!(matches!(result, Err(TuiError::BusyPrompt)));
+    assert!(matches!(
+        session
+            .app()
+            .auth_setup_overlay()
+            .map(AuthSetupOverlay::mode),
+        Some(AuthSetupMode::ApiKeyEntry { .. })
+    ));
+    assert!(!fixture.auth_path().exists());
+    assert!(!fixture.settings_path().exists());
+    assert_eq!(session.app().input().text(), "draft");
+    assert_eq!(
+        session.app().transcript().entries().len(),
+        transcript_len_after_submit
+    );
+    assert!(!render_to_string(session.app(), 80, 16).contains(sentinel));
+    assert!(
+        !format!("{:?}", session.app().transcript().entries()).contains(sentinel),
+        "sentinel secret must not leak into transcript debug output"
+    );
+
+    drain_session_prompt(&mut session, &mut rx).await;
+}
+
+#[tokio::test]
+async fn confirm_logout_while_running_is_busy_and_does_not_write_files_or_close_overlay() {
+    let fixture = CoreFixture::new();
+    fs::write(
+        fixture.auth_path(),
+        r#"{"openai":{"type":"api_key","key":"sk-stored-task5"}}"#,
+    )
+    .expect("seed auth file");
+    let auth_before = fs::read_to_string(fixture.auth_path()).expect("read auth before");
+    let mut session = fixture.make_session();
+    let env = BTreeMap::<String, String>::new();
+    session.app_mut().input_mut().insert("draft");
+    session
+        .open_logout_selector(&env)
+        .expect("logout selector should open");
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    session
+        .submit_prompt("original".to_owned(), tx)
+        .expect("submit should succeed");
+    let transcript_len_after_submit = session.app().transcript().entries().len();
+
+    let result = session.confirm_logout("openai", &env);
+
+    assert!(matches!(result, Err(TuiError::BusyPrompt)));
+    assert!(matches!(
+        session.app().auth_setup_overlay(),
+        Some(AuthSetupOverlay::LogoutSelector(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(fixture.auth_path()).expect("read auth after"),
+        auth_before
+    );
+    assert!(!fixture.settings_path().exists());
+    assert_eq!(session.app().input().text(), "draft");
+    assert_eq!(
+        session.app().transcript().entries().len(),
+        transcript_len_after_submit
+    );
+
+    drain_session_prompt(&mut session, &mut rx).await;
+}
+
 fn sse_response(body: &'static str) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .insert_header("content-type", "text/event-stream")
@@ -850,6 +1367,21 @@ async fn received_json_requests(server: &MockServer) -> Vec<Value> {
             serde_json::from_slice(&request.body).expect("request body should be valid JSON")
         })
         .collect()
+}
+
+fn read_json(path: PathBuf) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("file should be readable"))
+        .expect("file should contain JSON")
+}
+
+fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("terminal should construct");
+    terminal
+        .draw(|frame| render_app(frame, app))
+        .expect("draw should succeed");
+
+    terminal.backend().to_string()
 }
 
 /// Submits a prompt and drains all messages until Finished.
@@ -1046,6 +1578,29 @@ impl CoreFixture {
 
     fn project_dir(&self) -> PathBuf {
         self.temp.path().join("project")
+    }
+
+    fn auth_path(&self) -> PathBuf {
+        self.config().paths.auth_path().to_owned()
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.config().paths.settings_path().to_owned()
+    }
+
+    fn write_openai_auth_file(&self, key: &str, base_url: &str) {
+        fs::write(
+            self.auth_path(),
+            json!({
+                "openai": {
+                    "type": "api_key",
+                    "key": key,
+                    "baseUrl": base_url,
+                }
+            })
+            .to_string(),
+        )
+        .expect("write auth file");
     }
 
     fn create_session(&self, id: &str) -> PathBuf {

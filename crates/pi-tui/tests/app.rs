@@ -5,7 +5,7 @@ use pi_ai_types::{
 };
 use pi_tui::{
     app::{AppCommand, PromptState, SelectorKind, TuiApp},
-    auth_setup::{AuthProviderRow, AuthSetupMode},
+    auth_setup::{AuthProviderRow, AuthSetupMode, AuthSetupOverlay},
     keymap::TuiAction,
     transcript::{Transcript, TranscriptEntry},
 };
@@ -264,7 +264,7 @@ fn auth_cancel_restores_no_overlay_and_leaves_prompt_input_unchanged() {
 }
 
 #[test]
-fn submit_api_key_command_emits_secret_and_closes_overlay() {
+fn submit_api_key_command_emits_secret_and_keeps_overlay_open() {
     let mut app = TuiApp::new("openai", "gpt-5");
     let sentinel = "sk-phase5d-sentinel-secret";
     app.input_mut().insert("draft prompt");
@@ -282,7 +282,10 @@ fn submit_api_key_command_emits_secret_and_closes_overlay() {
             api_key: sentinel.to_owned(),
         })
     );
-    assert!(app.auth_setup_overlay().is_none());
+    assert!(matches!(
+        app.auth_setup_overlay().map(AuthSetupOverlay::mode),
+        Some(AuthSetupMode::ApiKeyEntry { .. })
+    ));
     assert_eq!(app.input().text(), "draft prompt");
 }
 
@@ -316,7 +319,7 @@ fn auth_provider_confirm_returns_login_provider_command() {
             provider_id: "openai".to_owned(),
         })
     );
-    assert!(app.auth_setup_overlay().is_none());
+    assert!(app.auth_setup_overlay().is_some());
 }
 
 #[test]
@@ -337,7 +340,7 @@ fn logout_provider_confirm_returns_logout_provider_command() {
             provider_id: "openai".to_owned(),
         })
     );
-    assert!(app.auth_setup_overlay().is_none());
+    assert!(app.auth_setup_overlay().is_some());
 }
 
 #[test]

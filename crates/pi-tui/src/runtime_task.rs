@@ -39,6 +39,10 @@ enum ControllerState {
     Lost {
         message: String,
     },
+    /// Idle runtime was intentionally discarded; setup actions can recover it.
+    Blocked {
+        message: String,
+    },
 }
 
 pub struct RuntimeController {
@@ -74,7 +78,7 @@ impl RuntimeController {
     ) -> Result<(), TuiError> {
         match &self.state {
             ControllerState::Running { .. } => return Err(TuiError::BusyPrompt),
-            ControllerState::Lost { message } => {
+            ControllerState::Lost { message } | ControllerState::Blocked { message } => {
                 return Err(TuiError::RuntimeLost {
                     message: message.clone(),
                 });
@@ -133,7 +137,7 @@ impl RuntimeController {
     /// - `TuiError::RuntimeLost` if the runtime was lost after a previous task crash.
     pub fn ensure_idle(&self) -> Result<(), TuiError> {
         match &self.state {
-            ControllerState::Idle(_) => Ok(()),
+            ControllerState::Idle(_) | ControllerState::Blocked { .. } => Ok(()),
             ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
             ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
                 message: message.clone(),
@@ -152,7 +156,7 @@ impl RuntimeController {
         runtime: AgentRuntime<Box<dyn ProviderClient>>,
     ) -> Result<(), TuiError> {
         match &self.state {
-            ControllerState::Idle(_) => {
+            ControllerState::Idle(_) | ControllerState::Blocked { .. } => {
                 self.state = ControllerState::Idle(Box::new(runtime));
                 Ok(())
             }
@@ -173,6 +177,25 @@ impl RuntimeController {
 
     pub fn mark_crashed(&mut self, message: String) {
         self.state = ControllerState::Lost { message };
+    }
+
+    /// Discards the idle runtime and leaves the controller recoverable by `replace_idle`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` if a prompt is running, or `TuiError::RuntimeLost`
+    /// if a previous task crash already made the runtime unrecoverable.
+    pub fn block_idle(&mut self, message: String) -> Result<(), TuiError> {
+        match &self.state {
+            ControllerState::Idle(_) | ControllerState::Blocked { .. } => {
+                self.state = ControllerState::Blocked { message };
+                Ok(())
+            }
+            ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
+            ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
+                message: message.clone(),
+            }),
+        }
     }
 }
 

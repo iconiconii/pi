@@ -18,6 +18,10 @@ pub enum TuiError {
     ModelSelectionUnavailableForMock,
     #[error("unsupported model provider {provider}")]
     UnsupportedModelProvider { provider: String },
+    #[error("OpenAI authentication is required before selecting a model; use Ctrl+L to log in")]
+    MissingOpenAiAuthForModelSelection,
+    #[error("OpenAI authentication is required before sending a prompt; use Ctrl+L to log in")]
+    MissingOpenAiAuthForPrompt,
     #[error("runtime was lost after a task crash and cannot accept new prompts: {message}")]
     RuntimeLost { message: String },
 }

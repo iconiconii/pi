@@ -382,6 +382,18 @@ impl TuiApp {
         }
     }
 
+    #[must_use]
+    pub fn selected_auth_provider_id(&self) -> Option<String> {
+        let overlay = self.auth_setup_overlay.as_ref()?;
+        let state = overlay.selector_state()?;
+        let selected_index = state.selected_backing_index()?;
+        Some(state.items().get(selected_index)?.provider_id().to_owned())
+    }
+
+    pub fn close_auth_setup(&mut self) {
+        self.auth_setup_overlay = None;
+    }
+
     pub fn apply_action(&mut self, action: TuiAction) -> Option<AppCommand> {
         if matches!(
             action,
@@ -798,7 +810,7 @@ impl TuiApp {
     }
 
     fn confirm_auth_selector(&mut self) -> Option<AppCommand> {
-        let overlay = self.auth_setup_overlay.take()?;
+        let overlay = self.auth_setup_overlay.as_ref()?;
         match overlay {
             AuthSetupOverlay::ProviderSelector(state) => {
                 let selected_index = state.selected_backing_index()?;
@@ -815,25 +827,20 @@ impl TuiApp {
     }
 
     fn submit_auth_entry(&mut self) -> Option<AppCommand> {
-        let overlay = self.auth_setup_overlay.take()?;
+        let overlay = self.auth_setup_overlay.as_ref()?;
         match overlay {
             AuthSetupOverlay::ApiKeyEntry {
                 provider_id,
-                provider_name,
                 secret_input,
+                ..
             } => {
                 let api_key = if let Ok(value) = secret_input.validated_value() {
                     value.to_owned()
                 } else {
-                    self.auth_setup_overlay = Some(AuthSetupOverlay::ApiKeyEntry {
-                        provider_id,
-                        provider_name,
-                        secret_input,
-                    });
                     return None;
                 };
                 Some(AppCommand::SubmitApiKey {
-                    provider_id,
+                    provider_id: provider_id.clone(),
                     api_key,
                 })
             }

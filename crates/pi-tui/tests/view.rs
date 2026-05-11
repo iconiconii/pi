@@ -182,6 +182,21 @@ fn api_key_entry_masks_secret_in_frame_buffer() {
 }
 
 #[test]
+fn api_key_entry_after_failed_save_keeps_secret_out_of_frame_buffer() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    let sentinel = "sk-task5-failed-save-sentinel";
+    app.open_api_key_entry("openai", "OpenAI");
+    for character in sentinel.chars() {
+        app.push_auth_secret_char(character);
+    }
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("OpenAI API Key"));
+    assert!(!screen.contains(sentinel));
+}
+
+#[test]
 fn auth_provider_selector_rows_render() {
     let mut app = TuiApp::new("openai", "gpt-5");
     app.open_login_selector(vec![AuthProviderRow::new(
