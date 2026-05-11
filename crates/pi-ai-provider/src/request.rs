@@ -9,6 +9,8 @@ use pi_ai_types::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRequest {
     pub model: ModelId,
+    #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub messages: Vec<AiMessage>,
     #[serde(default)]
     pub tools: Vec<ToolDefinition>,

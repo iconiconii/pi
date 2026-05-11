@@ -60,6 +60,6 @@ pub fn builtin_tools() -> Vec<Box<dyn Tool>> {
         Box::new(LsTool),
         Box::new(FindTool),
         Box::new(GrepTool),
-        Box::new(BashTool),
+        Box::new(BashTool::default()),
     ]
 }

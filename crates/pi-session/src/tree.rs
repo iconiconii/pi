@@ -24,7 +24,7 @@ pub(crate) fn active_messages(entries: &[SessionEntry]) -> Result<Vec<AiMessage>
     })
 }
 
-fn active_branch(entries: &[SessionEntry]) -> Result<Vec<&SessionEntry>, SessionError> {
+pub(crate) fn active_branch(entries: &[SessionEntry]) -> Result<Vec<&SessionEntry>, SessionError> {
     let mut entry_by_id = HashMap::new();
 
     for entry in entries {
@@ -69,7 +69,7 @@ fn active_branch(entries: &[SessionEntry]) -> Result<Vec<&SessionEntry>, Session
     Ok(branch)
 }
 
-fn entry_id(entry: &SessionEntry) -> Option<&str> {
+pub(crate) fn entry_id(entry: &SessionEntry) -> Option<&str> {
     match entry {
         SessionEntry::Session(_) => None,
         SessionEntry::Message(entry) => Some(entry.id.as_str()),

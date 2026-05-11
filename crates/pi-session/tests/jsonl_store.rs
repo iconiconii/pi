@@ -11,6 +11,17 @@ use pi_session::{MessageEntry, SessionEntry, SessionHeader, SessionStore};
 use pi_session::{ModelChangeEntry, SessionError, SessionInfoEntry};
 
 #[test]
+fn path_returns_backing_path() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("session.jsonl");
+
+    let store =
+        SessionStore::create(&path, session_header("session-path")).expect("create session store");
+
+    assert_eq!(store.path(), path.as_path());
+}
+
+#[test]
 fn appends_and_loads_jsonl_entries() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let path = temp_dir.path().join("session.jsonl");
@@ -58,6 +69,34 @@ fn parses_representative_ts_session_fixture() {
 }
 
 #[test]
+fn last_entry_id_returns_latest_non_header_branch_entry_id() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("last-entry.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("session-last-entry")).expect("create");
+
+    assert_eq!(store.last_entry_id(), None);
+
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append(SessionEntry::SessionInfo(SessionInfoEntry {
+            id: "session-info".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-10T00:00:02.000Z".into(),
+            name: Some("Named session".into()),
+        }))
+        .expect("append session info");
+
+    assert_eq!(store.last_entry_id(), Some("session-info"));
+}
+
+#[test]
 fn active_messages_follow_leaf_branch_only() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let path = temp_dir.path().join("session.jsonl");
@@ -91,6 +130,85 @@ fn active_messages_follow_leaf_branch_only() {
     assert_eq!(active_messages.len(), 2);
     assert_eq!(active_messages[0], user_message("root"));
     assert_eq!(active_messages[1], assistant_message("active"));
+}
+
+#[test]
+fn fork_to_copies_active_branch_and_sets_parent_session() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let source_path = temp_dir.path().join("source.jsonl");
+    let fork_path = temp_dir.path().join("fork.jsonl");
+    let mut source =
+        SessionStore::create(&source_path, session_header("session-source")).expect("create");
+
+    source
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    source
+        .append(SessionEntry::Message(message_entry(
+            "side-branch",
+            Some("root"),
+            user_message("side"),
+        )))
+        .expect("append side branch");
+    source
+        .append(SessionEntry::Message(message_entry(
+            "active-leaf",
+            Some("root"),
+            assistant_message("active"),
+        )))
+        .expect("append active leaf");
+
+    let fork_header = SessionHeader {
+        parent_session: Some(source_path.to_string_lossy().into_owned()),
+        ..session_header("session-fork")
+    };
+    let fork = source
+        .fork_to(&fork_path, fork_header.clone())
+        .expect("fork session");
+    let reopened = SessionStore::open(&fork_path).expect("open forked session");
+
+    assert_eq!(fork.path(), fork_path.as_path());
+    assert_eq!(reopened.header(), &fork_header);
+    assert_eq!(
+        reopened.entries(),
+        &[
+            SessionEntry::Session(fork_header),
+            SessionEntry::Message(message_entry("root", None, user_message("root"))),
+            SessionEntry::Message(message_entry(
+                "active-leaf",
+                Some("root"),
+                assistant_message("active"),
+            )),
+        ]
+    );
+}
+
+#[test]
+fn fork_to_errors_without_overwriting_existing_target() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let source_path = temp_dir.path().join("source.jsonl");
+    let mut source =
+        SessionStore::create(&source_path, session_header("session-source")).expect("create");
+    source
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    let before = fs::read_to_string(&source_path).expect("read source before fork");
+
+    let error = source
+        .fork_to(&source_path, session_header("session-fork"))
+        .expect_err("fork to source path should fail");
+    let after = fs::read_to_string(&source_path).expect("read source after fork");
+
+    assert!(matches!(error, SessionError::Io(_)));
+    assert_eq!(after, before);
 }
 
 #[test]

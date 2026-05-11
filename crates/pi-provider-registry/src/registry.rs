@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use pi_ai_provider::{ProviderClient, ProviderError};
 use pi_ai_types::model::ProviderId;
-use pi_auth_config::{AuthConfigError, EnvProvider, OpenAiAuth};
+use pi_auth_config::{AuthConfigError, EnvProvider, OpenAiAuth, OpenAiAuthFileEntry};
 use pi_provider_openai::OpenAiProvider;
 use thiserror::Error;
 
@@ -105,12 +105,42 @@ impl ProviderRegistry {
         &self,
         env: &impl EnvProvider,
     ) -> Result<Box<dyn ProviderClient>, ProviderError> {
+        self.openai_client_from_sources(env, None)
+    }
+
+    /// Constructs an `OpenAI` provider client from layered auth sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::MissingAuth`] when no API key is available.
+    /// Returns [`ProviderError::InvalidRequest`] when `OPENAI_BASE_URL` is
+    /// present but invalid.
+    pub fn openai_client_from_sources(
+        &self,
+        env: &impl EnvProvider,
+        file: Option<OpenAiAuthFileEntry>,
+    ) -> Result<Box<dyn ProviderClient>, ProviderError> {
+        let auth = self.openai_auth_from_sources(env, file)?;
+
+        Ok(Box::new(OpenAiProvider::new(auth)))
+    }
+
+    /// Resolves `OpenAI` auth from layered sources without constructing a client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::MissingAuth`] when no API key is available.
+    /// Returns [`ProviderError::InvalidRequest`] when `OPENAI_BASE_URL` is
+    /// present but invalid.
+    pub fn openai_auth_from_sources(
+        &self,
+        env: &impl EnvProvider,
+        file: Option<OpenAiAuthFileEntry>,
+    ) -> Result<OpenAiAuth, ProviderError> {
         self.get(&ProviderId(OPENAI_PROVIDER.into()))
             .map_err(provider_error_from_registry)?;
 
-        let auth = OpenAiAuth::from_env(env).map_err(|error| provider_error_from_auth(&error))?;
-
-        Ok(Box::new(OpenAiProvider::new(auth)))
+        OpenAiAuth::from_sources(env, file).map_err(|error| provider_error_from_auth(&error))
     }
 }
 

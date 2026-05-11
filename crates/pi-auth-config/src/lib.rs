@@ -37,3 +37,10 @@ impl fmt::Display for SecretString {
         formatter.write_str("<redacted>")
     }
 }
+
+/// `OpenAI` API-key credential loaded from an auth file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiAuthFileEntry {
+    pub api_key: SecretString,
+    pub base_url: Option<url::Url>,
+}

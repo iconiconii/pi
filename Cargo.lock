@@ -995,6 +995,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-app-config"
+version = "0.0.0"
+dependencies = [
+ "pi-auth-config",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
+]
+
+[[package]]
 name = "pi-auth-config"
 version = "0.0.0"
 dependencies = [
@@ -1006,18 +1018,35 @@ dependencies = [
 name = "pi-cli"
 version = "0.0.0"
 dependencies = [
+ "pi-headless",
+ "serde_json",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "pi-headless"
+version = "0.0.0"
+dependencies = [
  "clap",
  "pi-agent-runtime",
+ "pi-ai-provider",
  "pi-ai-test-support",
  "pi-ai-types",
+ "pi-app-config",
  "pi-auth-config",
+ "pi-model-resolver",
  "pi-provider-openai",
+ "pi-provider-registry",
+ "pi-rpc",
  "pi-session",
+ "pi-tools",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
- "wiremock",
+ "uuid",
 ]
 
 [[package]]
@@ -1093,6 +1122,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "walkdir",

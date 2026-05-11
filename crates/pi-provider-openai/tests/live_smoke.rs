@@ -71,6 +71,7 @@ fn text_request(model: String) -> ProviderRequest {
             provider: ProviderId("openai".into()),
             id: model,
         },
+        system_prompt: None,
         messages: vec![AiMessage::User(UserMessage {
             content: UserContent::Text("Reply with ok.".into()),
             timestamp: 1,

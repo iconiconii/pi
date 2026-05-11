@@ -4,5 +4,8 @@
 pub mod handler;
 pub mod types;
 
-pub use handler::{RpcHandler, RpcRuntime};
-pub use types::{RpcCommand, RpcError, RpcResponse, RpcResponseResult, RpcSessionState};
+pub use handler::{RpcActiveAbort, RpcHandler, RpcRuntime};
+pub use types::{
+    RpcCommand, RpcError, RpcOutput, RpcPromptResult, RpcResponse, RpcResponseResult,
+    RpcSessionState,
+};

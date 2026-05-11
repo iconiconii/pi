@@ -26,9 +26,28 @@ impl SessionStore {
     ///
     /// Returns [`SessionError`] if the file cannot be created or the header cannot be serialized.
     pub fn create(path: impl AsRef<Path>, header: SessionHeader) -> Result<Self, SessionError> {
+        Self::create_with_options(path, header, false)
+    }
+
+    fn create_new(path: impl AsRef<Path>, header: SessionHeader) -> Result<Self, SessionError> {
+        Self::create_with_options(path, header, true)
+    }
+
+    fn create_with_options(
+        path: impl AsRef<Path>,
+        header: SessionHeader,
+        create_new: bool,
+    ) -> Result<Self, SessionError> {
         let path = path.as_ref().to_path_buf();
         let header_entry = SessionEntry::Session(header.clone());
-        let mut file = File::create(&path)?;
+        let mut file = if create_new {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+        } else {
+            File::create(&path)?
+        };
 
         write_entry(&mut file, &header_entry)?;
 
@@ -106,6 +125,37 @@ impl SessionStore {
     #[must_use]
     pub fn header(&self) -> &SessionHeader {
         &self.header
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn last_entry_id(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(tree::entry_id)
+    }
+
+    /// Creates a new JSONL session by copying only the active branch entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the active branch is invalid or the fork file cannot be
+    /// created or written.
+    pub fn fork_to(
+        &self,
+        path: impl AsRef<Path>,
+        header: SessionHeader,
+    ) -> Result<Self, SessionError> {
+        let branch = tree::active_branch(&self.entries)?;
+        let mut fork = Self::create_new(path, header)?;
+
+        for entry in branch {
+            fork.append(entry.clone())?;
+        }
+
+        Ok(fork)
     }
 
     /// Returns messages from the active leaf branch.

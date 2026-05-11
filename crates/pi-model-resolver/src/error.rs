@@ -8,10 +8,10 @@ pub enum ModelResolverError {
     #[error("invalid model identifier")]
     InvalidModelId { input: String },
 
-    #[error("unknown provider")]
+    #[error("unknown provider {}", provider.0)]
     UnknownProvider { provider: ProviderId },
 
-    #[error("unknown model")]
+    #[error("unknown model {}/{}", model.provider.0, model.id)]
     UnknownModel { model: ModelId },
 
     #[error("unsupported model capability")]

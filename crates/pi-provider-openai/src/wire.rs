@@ -4,6 +4,8 @@ use serde_json::Value;
 #[derive(Debug, Serialize)]
 pub(crate) struct ResponsesRequest {
     pub(crate) model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) instructions: Option<String>,
     pub(crate) input: Vec<ResponseInputItem>,
     pub(crate) stream: bool,
     pub(crate) store: bool,

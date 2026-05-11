@@ -16,6 +16,7 @@ fn provider_request_serializes_model_messages_tools_and_thinking_level() {
             provider: ProviderId("openai".into()),
             id: "gpt-5".into(),
         },
+        system_prompt: Some("You are concise.".into()),
         messages: vec![AiMessage::User(UserMessage {
             content: UserContent::Text("hello".into()),
             timestamp: 123,
@@ -40,6 +41,7 @@ fn provider_request_serializes_model_messages_tools_and_thinking_level() {
                 "provider": "openai",
                 "id": "gpt-5"
             },
+            "systemPrompt": "You are concise.",
             "messages": [
                 {
                     "role": "user",
@@ -71,6 +73,7 @@ fn provider_request_defaults_tools_and_omits_missing_thinking_level() {
             provider: ProviderId("openai".into()),
             id: "gpt-5".into(),
         },
+        system_prompt: None,
         messages: Vec::new(),
         tools: Vec::new(),
         thinking_level: None,
@@ -79,6 +82,7 @@ fn provider_request_defaults_tools_and_omits_missing_thinking_level() {
     let value = serde_json::to_value(&request).unwrap();
 
     assert_eq!(value["tools"], json!([]));
+    assert!(value.get("systemPrompt").is_none());
     assert!(value.get("thinkingLevel").is_none());
 
     let decoded: ProviderRequest = serde_json::from_value(json!({
@@ -90,6 +94,7 @@ fn provider_request_defaults_tools_and_omits_missing_thinking_level() {
     }))
     .unwrap();
 
+    assert_eq!(decoded.system_prompt, None);
     assert_eq!(decoded.tools, Vec::new());
     assert_eq!(decoded.thinking_level, None);
 }

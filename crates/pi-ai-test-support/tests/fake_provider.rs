@@ -112,6 +112,7 @@ async fn records_provider_requests() {
             provider: ProviderId("fake".into()),
             id: "fake-model".into(),
         },
+        system_prompt: None,
         messages: vec![AiMessage::User(UserMessage {
             content: UserContent::Text("hello".into()),
             timestamp: 10,
@@ -146,6 +147,7 @@ fn empty_request() -> ProviderRequest {
             provider: ProviderId("fake".into()),
             id: "fake-model".into(),
         },
+        system_prompt: None,
         messages: Vec::new(),
         tools: Vec::new(),
         thinking_level: None,

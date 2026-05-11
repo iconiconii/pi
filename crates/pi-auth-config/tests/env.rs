@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use pi_auth_config::{AuthConfigError, OpenAiAuth, SecretString};
+use pi_auth_config::{AuthConfigError, OpenAiAuth, OpenAiAuthFileEntry, SecretString};
+use url::Url;
 
 #[test]
 fn openai_auth_errors_when_api_key_is_missing() {
@@ -77,4 +78,54 @@ fn secret_values_are_redacted_from_output() {
 
     assert!(!format!("{err:?}").contains("sk-test-key"));
     assert!(!err.to_string().contains("sk-test-key"));
+}
+
+#[test]
+fn from_sources_uses_file_key_when_env_missing() {
+    let env: BTreeMap<&str, &str> = BTreeMap::new();
+    let file = OpenAiAuthFileEntry {
+        api_key: SecretString::new("sk-file-key"),
+        base_url: Some(Url::parse("https://api.file.test/v1").unwrap()),
+    };
+
+    let auth = OpenAiAuth::from_sources(&env, Some(file)).unwrap();
+
+    assert_eq!(auth.api_key.as_str(), "sk-file-key");
+    assert_eq!(
+        auth.base_url.as_ref().unwrap().as_str(),
+        "https://api.file.test/v1"
+    );
+}
+
+#[test]
+fn from_sources_env_key_wins_over_file_key() {
+    let env = BTreeMap::from([("OPENAI_API_KEY", "sk-env-key")]);
+    let file = OpenAiAuthFileEntry {
+        api_key: SecretString::new("sk-file-key"),
+        base_url: None,
+    };
+
+    let auth = OpenAiAuth::from_sources(&env, Some(file)).unwrap();
+
+    assert_eq!(auth.api_key.as_str(), "sk-env-key");
+}
+
+#[test]
+fn from_sources_env_base_url_wins_over_file_base_url() {
+    let env = BTreeMap::from([
+        ("OPENAI_API_KEY", "sk-env-key"),
+        ("OPENAI_BASE_URL", "https://api.env.test/v1"),
+    ]);
+    let file = OpenAiAuthFileEntry {
+        api_key: SecretString::new("sk-file-key"),
+        base_url: Some(Url::parse("https://api.file.test/v1").unwrap()),
+    };
+
+    let auth = OpenAiAuth::from_sources(&env, Some(file)).unwrap();
+
+    assert_eq!(auth.api_key.as_str(), "sk-env-key");
+    assert_eq!(
+        auth.base_url.as_ref().unwrap().as_str(),
+        "https://api.env.test/v1"
+    );
 }

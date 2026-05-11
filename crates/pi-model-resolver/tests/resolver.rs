@@ -68,6 +68,22 @@ fn rejects_unknown_model_for_known_provider() {
 }
 
 #[test]
+fn does_not_provide_hidden_live_default_model() {
+    let model_resolver = resolver();
+
+    let error = model_resolver
+        .resolve("")
+        .expect_err("callers must pass an explicit provider/model id");
+
+    assert_eq!(
+        error,
+        ModelResolverError::InvalidModelId {
+            input: String::new()
+        }
+    );
+}
+
+#[test]
 fn rejects_missing_openai_auth_when_constructing_client() {
     let registry = ProviderRegistry::builtin();
     let env = BTreeMap::<String, String>::new();

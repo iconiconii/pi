@@ -367,6 +367,7 @@ fn text_request() -> ProviderRequest {
             provider: ProviderId("openai".into()),
             id: "gpt-5".into(),
         },
+        system_prompt: None,
         messages: vec![AiMessage::User(UserMessage {
             content: UserContent::Text("hello".into()),
             timestamp: 1,

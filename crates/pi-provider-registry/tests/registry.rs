@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use pi_ai_provider::ProviderError;
 use pi_ai_types::model::ProviderId;
+use pi_auth_config::{OpenAiAuthFileEntry, SecretString};
 use pi_provider_registry::{ProviderCapability, ProviderRegistry, ProviderRegistryError};
 
 #[test]
@@ -69,4 +70,36 @@ fn openai_client_construction_rejects_missing_auth_without_network() {
 
     assert!(matches!(error, ProviderError::MissingAuth { .. }));
     assert!(error.message().contains("OPENAI_API_KEY"));
+}
+
+#[test]
+fn openai_auth_from_sources_prefers_env_over_auth_file() {
+    let registry = ProviderRegistry::builtin();
+    let env = BTreeMap::from([("OPENAI_API_KEY", "sk-env-key")]);
+    let file = OpenAiAuthFileEntry {
+        api_key: SecretString::new("sk-file-key"),
+        base_url: None,
+    };
+
+    let auth = registry
+        .openai_auth_from_sources(&env, Some(file))
+        .expect("env auth should be accepted");
+
+    assert_eq!(auth.api_key.as_str(), "sk-env-key");
+}
+
+#[test]
+fn openai_auth_from_sources_uses_auth_file_when_env_is_absent() {
+    let registry = ProviderRegistry::builtin();
+    let env = BTreeMap::<String, String>::new();
+    let file = OpenAiAuthFileEntry {
+        api_key: SecretString::new("sk-file-key"),
+        base_url: None,
+    };
+
+    let auth = registry
+        .openai_auth_from_sources(&env, Some(file))
+        .expect("auth file auth should be accepted when env is absent");
+
+    assert_eq!(auth.api_key.as_str(), "sk-file-key");
 }

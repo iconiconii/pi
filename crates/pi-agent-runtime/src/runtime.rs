@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +29,7 @@ pub struct AgentRuntime<P> {
     cwd: PathBuf,
     model: ModelId,
     api: String,
+    system_prompt: Option<String>,
     thinking_level: ThinkingLevel,
     max_tool_iterations: usize,
     abort_handle: RuntimeAbortHandle,
@@ -65,6 +66,7 @@ where
             cwd,
             model,
             api: api.into(),
+            system_prompt: None,
             thinking_level: ThinkingLevel::Medium,
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
             abort_handle: RuntimeAbortHandle::default(),
@@ -89,6 +91,15 @@ where
     #[must_use]
     pub const fn thinking_level(&self) -> ThinkingLevel {
         self.thinking_level
+    }
+
+    #[must_use]
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.system_prompt.as_deref()
+    }
+
+    pub fn set_system_prompt(&mut self, system_prompt: Option<String>) {
+        self.system_prompt = system_prompt;
     }
 
     pub const fn set_thinking_level(&mut self, thinking_level: ThinkingLevel) {
@@ -118,6 +129,24 @@ where
         &mut self,
         text: impl Into<String> + Send,
     ) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+        self.prompt_with_event_sink(text, |_| Ok(())).await
+    }
+
+    /// Sends a user prompt and invokes `sink` for each runtime event as it is produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when session persistence fails, the provider stream fails, the
+    /// prompt is aborted, the sink returns an error, or the tool loop exceeds the configured
+    /// iteration limit.
+    pub async fn prompt_with_event_sink<F>(
+        &mut self,
+        text: impl Into<String> + Send,
+        mut sink: F,
+    ) -> Result<Vec<RuntimeEvent>, RuntimeError>
+    where
+        F: FnMut(&RuntimeEvent) -> Result<(), RuntimeError> + Send,
+    {
         self.check_aborted()?;
         let timestamp = timestamp();
         self.append_message(AiMessage::User(UserMessage {
@@ -130,7 +159,7 @@ where
 
         loop {
             self.check_aborted()?;
-            let turn = self.collect_provider_turn().await?;
+            let turn = self.collect_provider_turn(&mut sink).await?;
             let has_tool_calls = !turn.tool_calls.is_empty();
 
             if has_tool_calls && tool_iterations >= self.max_tool_iterations {
@@ -151,17 +180,27 @@ where
             for tool_call in turn.tool_calls {
                 self.check_aborted()?;
                 let result = self.execute_tool_call(&tool_call).await?;
+                emit_event(
+                    &mut events,
+                    &mut sink,
+                    RuntimeEvent::ToolResult {
+                        result: result.clone(),
+                    },
+                )?;
                 self.append_tool_result(&result)?;
-                events.push(RuntimeEvent::ToolResult { result });
             }
         }
 
         Ok(events)
     }
 
-    async fn collect_provider_turn(&self) -> Result<ProviderTurn, RuntimeError> {
+    async fn collect_provider_turn<F>(&self, sink: &mut F) -> Result<ProviderTurn, RuntimeError>
+    where
+        F: FnMut(&RuntimeEvent) -> Result<(), RuntimeError> + Send,
+    {
         let request = ProviderRequest {
             model: self.model.clone(),
+            system_prompt: self.system_prompt.clone(),
             messages: self.session.active_messages()?,
             tools: self.tool_definitions(),
             thinking_level: Some(self.thinking_level),
@@ -170,6 +209,8 @@ where
         let mut assistant_content = Vec::new();
         let mut events = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut tool_call_ids = HashSet::new();
+        let mut assistant_tool_call_ids = HashSet::new();
         let mut stop_reason = StopReason::Stop;
         let mut usage = None;
 
@@ -178,32 +219,55 @@ where
             match event {
                 AiStreamEvent::TextDelta { text } => {
                     push_text_content(&mut assistant_content, &text);
-                    events.push(RuntimeEvent::AssistantText { text });
+                    emit_event(&mut events, sink, RuntimeEvent::AssistantText { text })?;
                 }
                 AiStreamEvent::ThinkingDelta { text } => {
                     push_thinking_content(&mut assistant_content, &text);
-                    events.push(RuntimeEvent::AssistantThinking { text });
+                    emit_event(&mut events, sink, RuntimeEvent::AssistantThinking { text })?;
                 }
                 AiStreamEvent::Content { content } => {
-                    collect_tool_calls_from_content(&content, &mut tool_calls, &mut events);
-                    assistant_content.extend(content.clone());
-                    events.push(RuntimeEvent::AssistantContent { content });
+                    collect_tool_calls_from_content(
+                        &content,
+                        &mut tool_calls,
+                        &mut tool_call_ids,
+                        &mut assistant_content,
+                        &mut assistant_tool_call_ids,
+                        &mut events,
+                        sink,
+                    )?;
+                    emit_event(
+                        &mut events,
+                        sink,
+                        RuntimeEvent::AssistantContent { content },
+                    )?;
                 }
                 AiStreamEvent::ToolCall(tool_call) => {
-                    assistant_content.push(AssistantContentPart::ToolCall(tool_call.clone()));
-                    events.push(RuntimeEvent::ToolCall {
-                        call: tool_call.clone(),
-                    });
-                    tool_calls.push(tool_call);
+                    emit_event(
+                        &mut events,
+                        sink,
+                        RuntimeEvent::ToolCall {
+                            call: tool_call.clone(),
+                        },
+                    )?;
+                    push_assistant_content_part(
+                        &mut assistant_content,
+                        &mut assistant_tool_call_ids,
+                        AssistantContentPart::ToolCall(tool_call.clone()),
+                    );
+                    push_unique_tool_call(&mut tool_calls, &mut tool_call_ids, tool_call);
                 }
                 AiStreamEvent::Usage { usage: event_usage } => {
                     usage = Some(event_usage);
                 }
                 AiStreamEvent::Stop { reason } => {
                     stop_reason = reason;
-                    events.push(RuntimeEvent::Stop {
-                        reason: stop_reason.clone(),
-                    });
+                    emit_event(
+                        &mut events,
+                        sink,
+                        RuntimeEvent::Stop {
+                            reason: stop_reason.clone(),
+                        },
+                    )?;
                 }
             }
         }
@@ -328,16 +392,62 @@ fn tools_by_name(tools: Vec<Box<dyn Tool>>) -> HashMap<String, Box<dyn Tool>> {
 fn collect_tool_calls_from_content(
     content: &[AssistantContentPart],
     tool_calls: &mut Vec<ToolCall>,
+    tool_call_ids: &mut HashSet<String>,
+    assistant_content: &mut Vec<AssistantContentPart>,
+    assistant_tool_call_ids: &mut HashSet<String>,
     events: &mut Vec<RuntimeEvent>,
-) {
+    sink: &mut impl FnMut(&RuntimeEvent) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
     for part in content {
         if let AssistantContentPart::ToolCall(tool_call) = part {
-            events.push(RuntimeEvent::ToolCall {
-                call: tool_call.clone(),
-            });
-            tool_calls.push(tool_call.clone());
+            emit_event(
+                events,
+                sink,
+                RuntimeEvent::ToolCall {
+                    call: tool_call.clone(),
+                },
+            )?;
+            push_unique_tool_call(tool_calls, tool_call_ids, tool_call.clone());
+        }
+
+        push_assistant_content_part(assistant_content, assistant_tool_call_ids, part.clone());
+    }
+
+    Ok(())
+}
+
+fn push_assistant_content_part(
+    assistant_content: &mut Vec<AssistantContentPart>,
+    assistant_tool_call_ids: &mut HashSet<String>,
+    part: AssistantContentPart,
+) {
+    if let AssistantContentPart::ToolCall(tool_call) = &part {
+        if !assistant_tool_call_ids.insert(tool_call.id.clone()) {
+            return;
         }
     }
+
+    assistant_content.push(part);
+}
+
+fn push_unique_tool_call(
+    tool_calls: &mut Vec<ToolCall>,
+    tool_call_ids: &mut HashSet<String>,
+    tool_call: ToolCall,
+) {
+    if tool_call_ids.insert(tool_call.id.clone()) {
+        tool_calls.push(tool_call);
+    }
+}
+
+fn emit_event(
+    events: &mut Vec<RuntimeEvent>,
+    sink: &mut impl FnMut(&RuntimeEvent) -> Result<(), RuntimeError>,
+    event: RuntimeEvent,
+) -> Result<(), RuntimeError> {
+    sink(&event)?;
+    events.push(event);
+    Ok(())
 }
 
 fn push_text_content(content: &mut Vec<AssistantContentPart>, text: &str) {

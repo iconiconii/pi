@@ -1,27 +1,31 @@
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-use pi_tools::{EditTool, FindTool, GrepTool, LsTool, ReadTool, Tool, ToolContext, WriteTool};
+use pi_tools::{
+    EditTool, FindTool, GrepTool, LsTool, ReadTool, Tool, ToolContext, ToolError, WriteTool,
+};
 use serde_json::json;
+use tempfile::TempDir;
 
-fn temp_workspace(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock should be after epoch")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("pi-tools-{name}-{nanos}"));
-    std::fs::create_dir_all(&path).expect("temp workspace should be created");
-    path
+fn temp_workspace() -> TempDir {
+    tempfile::tempdir().expect("temp workspace should be created")
 }
 
 fn context(cwd: &Path) -> ToolContext {
     ToolContext::new(cwd)
 }
 
+fn assert_path_escape(error: ToolError) {
+    match error {
+        ToolError::PathEscapesCwd(_) => {}
+        other => panic!("expected path escape error, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn read_write_edit_ls_find_and_grep_operate_under_cwd() {
-    let cwd = temp_workspace("fs-roundtrip");
-    let context = context(&cwd);
+    let workspace = temp_workspace();
+    let cwd = workspace.path();
+    let context = context(cwd);
 
     let write = WriteTool;
     let result = write
@@ -99,7 +103,8 @@ async fn read_write_edit_ls_find_and_grep_operate_under_cwd() {
 
 #[tokio::test]
 async fn write_rejects_new_file_under_symlink_that_escapes_cwd() {
-    let parent = temp_workspace("symlink-escape-parent");
+    let parent = temp_workspace();
+    let parent = parent.path();
     let cwd = parent.join("cwd");
     let outside = parent.join("outside");
     std::fs::create_dir_all(&cwd).expect("cwd should be created");
@@ -115,7 +120,7 @@ async fn write_rejects_new_file_under_symlink_that_escapes_cwd() {
 
     WriteTool
         .execute(
-            &context(&cwd),
+            &context(cwd.as_path()),
             json!({
                 "path": "link_to_outside/new/file.txt",
                 "content": "escape"
@@ -132,8 +137,9 @@ async fn write_rejects_new_file_under_symlink_that_escapes_cwd() {
 
 #[tokio::test]
 async fn tool_results_use_context_call_id_when_present() {
-    let cwd = temp_workspace("call-id");
-    let context = ToolContext::with_call_id(&cwd, "call-write-1");
+    let workspace = temp_workspace();
+    let cwd = workspace.path();
+    let context = ToolContext::with_call_id(cwd, "call-write-1");
 
     let result = WriteTool
         .execute(
@@ -151,7 +157,8 @@ async fn tool_results_use_context_call_id_when_present() {
 
 #[tokio::test]
 async fn grep_preserves_numeric_line_order_within_file() {
-    let cwd = temp_workspace("grep-line-order");
+    let workspace = temp_workspace();
+    let cwd = workspace.path();
     let mut lines = ["other"; 10];
     lines[1] = "needle two";
     lines[9] = "needle ten";
@@ -159,7 +166,7 @@ async fn grep_preserves_numeric_line_order_within_file() {
         .expect("file should be written");
 
     let result = GrepTool
-        .execute(&context(&cwd), json!({ "pattern": "needle" }))
+        .execute(&context(cwd), json!({ "pattern": "needle" }))
         .await
         .expect("grep should succeed");
 
@@ -171,12 +178,13 @@ async fn grep_preserves_numeric_line_order_within_file() {
 
 #[tokio::test]
 async fn edit_errors_when_find_text_is_absent() {
-    let cwd = temp_workspace("edit-missing");
+    let workspace = temp_workspace();
+    let cwd = workspace.path();
     std::fs::write(cwd.join("file.txt"), "unchanged\n").expect("file should be written");
 
     let error = EditTool
         .execute(
-            &context(&cwd),
+            &context(cwd),
             json!({
                 "path": "file.txt",
                 "find": "missing",
@@ -191,39 +199,209 @@ async fn edit_errors_when_find_text_is_absent() {
 
 #[tokio::test]
 async fn tools_reject_paths_that_escape_cwd() {
-    let parent = temp_workspace("escape-parent");
+    let parent = temp_workspace();
+    let parent = parent.path();
     let cwd = parent.join("cwd");
     std::fs::create_dir_all(&cwd).expect("cwd should be created");
     std::fs::write(parent.join("outside.txt"), "outside").expect("outside file should be written");
 
-    let context = context(&cwd);
+    let context = context(cwd.as_path());
 
-    ReadTool
-        .execute(&context, json!({ "path": "../outside.txt" }))
-        .await
-        .expect_err("existing escaped read should be rejected");
+    assert_path_escape(
+        ReadTool
+            .execute(&context, json!({ "path": "../outside.txt" }))
+            .await
+            .expect_err("existing escaped read should be rejected"),
+    );
 
-    WriteTool
-        .execute(
-            &context,
-            json!({
-                "path": "../new-outside.txt",
-                "content": "escape"
-            }),
-        )
+    assert_path_escape(
+        EditTool
+            .execute(
+                &context,
+                json!({
+                    "path": "../outside.txt",
+                    "find": "outside",
+                    "replace": "changed"
+                }),
+            )
+            .await
+            .expect_err("existing escaped edit should be rejected"),
+    );
+
+    assert_path_escape(
+        LsTool
+            .execute(&context, json!({ "path": ".." }))
+            .await
+            .expect_err("escaped ls should be rejected"),
+    );
+
+    assert_path_escape(
+        FindTool
+            .execute(
+                &context,
+                json!({
+                    "path": "..",
+                    "pattern": "*.txt"
+                }),
+            )
+            .await
+            .expect_err("escaped find should be rejected"),
+    );
+
+    assert_path_escape(
+        GrepTool
+            .execute(
+                &context,
+                json!({
+                    "path": "..",
+                    "pattern": "outside"
+                }),
+            )
+            .await
+            .expect_err("escaped grep should be rejected"),
+    );
+
+    assert_path_escape(
+        WriteTool
+            .execute(
+                &context,
+                json!({
+                    "path": "../new-outside.txt",
+                    "content": "escape"
+                }),
+            )
+            .await
+            .expect_err("new escaped write should be rejected"),
+    );
+}
+
+#[tokio::test]
+async fn tools_reject_symlink_paths_that_canonicalize_outside_cwd() {
+    let parent = temp_workspace();
+    let parent = parent.path();
+    let cwd = parent.join("cwd");
+    let outside = parent.join("outside");
+    std::fs::create_dir_all(&cwd).expect("cwd should be created");
+    std::fs::create_dir_all(&outside).expect("outside dir should be created");
+    std::fs::write(outside.join("outside.txt"), "outside needle\n")
+        .expect("outside file should be written");
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, cwd.join("link_to_outside"))
+        .expect("escape symlink should be created");
+
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside, cwd.join("link_to_outside"))
+        .expect("escape symlink should be created");
+
+    let context = context(cwd.as_path());
+
+    assert_path_escape(
+        ReadTool
+            .execute(&context, json!({ "path": "link_to_outside/outside.txt" }))
+            .await
+            .expect_err("symlink escaped read should be rejected"),
+    );
+
+    assert_path_escape(
+        EditTool
+            .execute(
+                &context,
+                json!({
+                    "path": "link_to_outside/outside.txt",
+                    "find": "outside",
+                    "replace": "changed"
+                }),
+            )
+            .await
+            .expect_err("symlink escaped edit should be rejected"),
+    );
+
+    assert_path_escape(
+        LsTool
+            .execute(&context, json!({ "path": "link_to_outside" }))
+            .await
+            .expect_err("symlink escaped ls should be rejected"),
+    );
+
+    assert_path_escape(
+        FindTool
+            .execute(
+                &context,
+                json!({
+                    "path": "link_to_outside",
+                    "pattern": "*.txt"
+                }),
+            )
+            .await
+            .expect_err("symlink escaped find should be rejected"),
+    );
+
+    assert_path_escape(
+        GrepTool
+            .execute(
+                &context,
+                json!({
+                    "path": "link_to_outside",
+                    "pattern": "needle"
+                }),
+            )
+            .await
+            .expect_err("symlink escaped grep should be rejected"),
+    );
+
+    assert_path_escape(
+        WriteTool
+            .execute(
+                &context,
+                json!({
+                    "path": "link_to_outside/new.txt",
+                    "content": "escape"
+                }),
+            )
+            .await
+            .expect_err("symlink escaped write should be rejected"),
+    );
+}
+
+#[tokio::test]
+async fn find_and_grep_return_deterministic_sorted_output() {
+    let workspace = temp_workspace();
+    let cwd = workspace.path();
+    std::fs::create_dir_all(cwd.join("zeta")).expect("zeta dir should be created");
+    std::fs::create_dir_all(cwd.join("alpha")).expect("alpha dir should be created");
+    std::fs::write(cwd.join("zeta/two.txt"), "needle zeta\n").expect("zeta file");
+    std::fs::write(cwd.join("alpha/one.txt"), "needle alpha\n").expect("alpha file");
+    std::fs::write(cwd.join("middle.txt"), "needle middle\n").expect("middle file");
+
+    let context = context(cwd);
+
+    let result = FindTool
+        .execute(&context, json!({ "pattern": "*.txt" }))
         .await
-        .expect_err("new escaped write should be rejected");
+        .expect("find should succeed");
+    assert_eq!("alpha/one.txt\nmiddle.txt\nzeta/two.txt", result.content);
+
+    let result = GrepTool
+        .execute(&context, json!({ "pattern": "needle" }))
+        .await
+        .expect("grep should succeed");
+    assert_eq!(
+        "alpha/one.txt:1:needle alpha\nmiddle.txt:1:needle middle\nzeta/two.txt:1:needle zeta",
+        result.content
+    );
 }
 
 #[tokio::test]
 async fn existing_path_tools_reject_absolute_paths_inside_cwd() {
-    let cwd = temp_workspace("absolute-inside");
+    let workspace = temp_workspace();
+    let cwd = workspace.path();
     let nested = cwd.join("notes");
     std::fs::create_dir_all(&nested).expect("nested directory should be created");
     let file = nested.join("inside.txt");
     std::fs::write(&file, "needle\n").expect("inside file should be written");
 
-    let context = context(&cwd);
+    let context = context(cwd);
     let absolute_file = file.to_string_lossy();
     let absolute_dir = nested.to_string_lossy();
 

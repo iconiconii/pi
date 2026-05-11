@@ -13,3 +13,13 @@ pub type ProviderEventStream =
 pub trait ProviderClient: Send + Sync {
     async fn stream(&self, request: ProviderRequest) -> Result<ProviderEventStream, ProviderError>;
 }
+
+#[async_trait]
+impl<T> ProviderClient for Box<T>
+where
+    T: ProviderClient + ?Sized,
+{
+    async fn stream(&self, request: ProviderRequest) -> Result<ProviderEventStream, ProviderError> {
+        (**self).stream(request).await
+    }
+}

@@ -37,6 +37,9 @@ out.html
 packages/coding-agent/binaries/
 todo.md
 plans/
+!docs/superpowers/plans/
+docs/superpowers/plans/*
+!docs/superpowers/plans/2026-05-10-rust-headless-cli-rpc.md
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
 collect.sh

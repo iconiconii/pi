@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -10,6 +11,8 @@ pub enum ToolError {
     Regex(#[from] regex::Error),
     #[error("walkdir error: {0}")]
     Walkdir(#[from] walkdir::Error),
+    #[error("command timed out after {timeout:?}")]
+    CommandTimedOut { timeout: Duration },
     #[error("path escapes tool cwd: {0}")]
     PathEscapesCwd(PathBuf),
     #[error("find text was not present in {path}")]

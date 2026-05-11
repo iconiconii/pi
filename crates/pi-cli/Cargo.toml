@@ -8,18 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "pi"
+path = "src/main.rs"
+
 [dependencies]
-clap.workspace = true
-pi-agent-runtime = { path = "../pi-agent-runtime" }
-pi-ai-test-support = { path = "../pi-ai-test-support" }
-pi-ai-types = { path = "../pi-ai-types" }
-pi-auth-config = { path = "../pi-auth-config" }
-pi-provider-openai = { path = "../pi-provider-openai" }
-pi-session = { path = "../pi-session" }
-serde_json.workspace = true
-tempfile.workspace = true
-thiserror.workspace = true
+pi-headless = { path = "../pi-headless" }
 tokio.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 wiremock.workspace = true

@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::{AuthConfigError, SecretString};
+use crate::{AuthConfigError, OpenAiAuthFileEntry, SecretString};
 use url::Url;
 
 const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
@@ -59,15 +59,36 @@ impl OpenAiAuth {
     /// Returns an error when `OPENAI_API_KEY` is missing or when
     /// `OPENAI_BASE_URL` is present but cannot be parsed as a URL.
     pub fn from_env(env: &impl EnvProvider) -> Result<Self, AuthConfigError> {
+        Self::from_sources(env, None)
+    }
+
+    /// Reads `OpenAI` authentication settings from environment and auth file sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no API key is available or when `OPENAI_BASE_URL`
+    /// is present but cannot be parsed as a URL.
+    pub fn from_sources(
+        env: &impl EnvProvider,
+        file: Option<OpenAiAuthFileEntry>,
+    ) -> Result<Self, AuthConfigError> {
         let api_key = env
             .get(OPENAI_API_KEY)
             .filter(|value| !value.trim().is_empty())
-            .ok_or(AuthConfigError::MissingEnv {
-                name: OPENAI_API_KEY,
-            })?;
+            .map_or_else(
+                || {
+                    file.as_ref().map(|file| file.api_key.clone()).ok_or(
+                        AuthConfigError::MissingEnv {
+                            name: OPENAI_API_KEY,
+                        },
+                    )
+                },
+                |value| Ok(SecretString::new(value)),
+            )?;
 
-        let base_url = env
+        let env_base_url = env
             .get(OPENAI_BASE_URL)
+            .filter(|value| !value.trim().is_empty())
             .map(|value| {
                 Url::parse(&value).map_err(|source| AuthConfigError::InvalidBaseUrl {
                     name: OPENAI_BASE_URL,
@@ -76,9 +97,8 @@ impl OpenAiAuth {
             })
             .transpose()?;
 
-        Ok(Self {
-            api_key: SecretString::new(api_key),
-            base_url,
-        })
+        let base_url = env_base_url.or_else(|| file.and_then(|file| file.base_url));
+
+        Ok(Self { api_key, base_url })
     }
 }

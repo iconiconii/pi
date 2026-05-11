@@ -2,17 +2,17 @@ use async_trait::async_trait;
 use pi_ai_types::{
     model::{ModelId, ProviderId, ThinkingLevel},
     runtime::RuntimeEvent,
-    stream::StopReason,
 };
 use pi_rpc::{
-    RpcCommand, RpcError, RpcHandler, RpcResponse, RpcResponseResult, RpcRuntime, RpcSessionState,
+    RpcCommand, RpcError, RpcHandler, RpcOutput, RpcPromptResult, RpcResponse, RpcResponseResult,
+    RpcRuntime, RpcSessionState,
 };
 use serde_json::json;
 
 #[test]
 fn prompt_command_round_trips() {
     let command = RpcCommand::Prompt {
-        id: Some("cmd-1".into()),
+        id: Some("1".into()),
         message: "hello".into(),
     };
 
@@ -22,7 +22,7 @@ fn prompt_command_round_trips() {
         value,
         json!({
             "type": "prompt",
-            "id": "cmd-1",
+            "id": "1",
             "message": "hello"
         })
     );
@@ -35,7 +35,7 @@ fn prompt_command_round_trips() {
 #[test]
 fn get_state_command_round_trips() {
     let command = RpcCommand::GetState {
-        id: Some("cmd-2".into()),
+        id: Some("2".into()),
     };
 
     let value = serde_json::to_value(&command).unwrap();
@@ -44,7 +44,7 @@ fn get_state_command_round_trips() {
         value,
         json!({
             "type": "get_state",
-            "id": "cmd-2"
+            "id": "2"
         })
     );
     assert_eq!(
@@ -56,7 +56,7 @@ fn get_state_command_round_trips() {
 #[test]
 fn abort_command_round_trips() {
     let command = RpcCommand::Abort {
-        id: Some("cmd-3".into()),
+        id: Some("3".into()),
     };
 
     let value = serde_json::to_value(&command).unwrap();
@@ -65,7 +65,7 @@ fn abort_command_round_trips() {
         value,
         json!({
             "type": "abort",
-            "id": "cmd-3"
+            "id": "3"
         })
     );
     assert_eq!(
@@ -75,40 +75,99 @@ fn abort_command_round_trips() {
 }
 
 #[test]
-fn success_response_round_trips() {
-    let response = RpcResponse::success(
-        Some("cmd-1".into()),
-        RpcResponseResult::Prompt {
-            events: vec![RuntimeEvent::Stop {
-                reason: StopReason::Stop,
-            }],
-        },
-    );
+fn shutdown_command_round_trips() {
+    let command = RpcCommand::Shutdown {
+        id: Some("4".into()),
+    };
 
-    let value = serde_json::to_value(&response).unwrap();
+    let value = serde_json::to_value(&command).unwrap();
 
     assert_eq!(
         value,
         json!({
-            "id": "cmd-1",
-            "success": true,
-            "result": {
-                "type": "prompt",
-                "events": [
-                    { "type": "stop", "reason": "stop" }
-                ]
-            }
+            "type": "shutdown",
+            "id": "4"
         })
     );
     assert_eq!(
-        serde_json::from_value::<RpcResponse>(value).unwrap(),
-        response
+        serde_json::from_value::<RpcCommand>(value).unwrap(),
+        command
     );
 }
 
 #[test]
-fn response_rejects_mismatched_success_body() {
+fn ready_output_round_trips() {
+    let output = RpcOutput::Ready {
+        protocol: "pi-rpc-v0".into(),
+    };
+
+    let value = serde_json::to_value(&output).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "ready",
+            "protocol": "pi-rpc-v0"
+        })
+    );
+    assert_eq!(serde_json::from_value::<RpcOutput>(value).unwrap(), output);
+}
+
+#[test]
+fn event_output_round_trips() {
+    let output = RpcOutput::Event {
+        id: Some("1".into()),
+        event: RuntimeEvent::AssistantText {
+            text: "hello".into(),
+        },
+    };
+
+    let value = serde_json::to_value(&output).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "event",
+            "id": "1",
+            "event": {
+                "type": "assistant_text",
+                "text": "hello"
+            }
+        })
+    );
+    assert_eq!(serde_json::from_value::<RpcOutput>(value).unwrap(), output);
+}
+
+#[test]
+fn success_response_output_round_trips() {
+    let output = RpcOutput::Response(RpcResponse::success(
+        Some("1".into()),
+        RpcResponseResult::Prompt {
+            session_id: "session-1".into(),
+        },
+    ));
+
+    let value = serde_json::to_value(&output).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "response",
+            "id": "1",
+            "success": true,
+            "result": {
+                "type": "prompt",
+                "sessionId": "session-1"
+            }
+        })
+    );
+    assert_eq!(serde_json::from_value::<RpcOutput>(value).unwrap(), output);
+}
+
+#[test]
+fn response_output_rejects_mismatched_success_body() {
     let value = json!({
+        "type": "response",
         "id": "cmd-bad",
         "success": false,
         "result": {
@@ -120,29 +179,27 @@ fn response_rejects_mismatched_success_body() {
 }
 
 #[test]
-fn error_response_round_trips() {
-    let response = RpcResponse::error(
-        Some("cmd-1".into()),
-        RpcError::coded("failed", "runtime_error"),
-    );
+fn error_response_output_round_trips() {
+    let output = RpcOutput::Response(RpcResponse::error(
+        Some("bad".into()),
+        RpcError::coded("unknown command", "unknown_command"),
+    ));
 
-    let value = serde_json::to_value(&response).unwrap();
+    let value = serde_json::to_value(&output).unwrap();
 
     assert_eq!(
         value,
         json!({
-            "id": "cmd-1",
+            "type": "response",
+            "id": "bad",
             "success": false,
             "error": {
-                "message": "failed",
-                "code": "runtime_error"
+                "message": "unknown command",
+                "code": "unknown_command"
             }
         })
     );
-    assert_eq!(
-        serde_json::from_value::<RpcResponse>(value).unwrap(),
-        response
-    );
+    assert_eq!(serde_json::from_value::<RpcOutput>(value).unwrap(), output);
 }
 
 #[test]
@@ -170,32 +227,42 @@ fn runtime_event_round_trips() {
 async fn handler_dispatches_prompt_state_and_abort() {
     let mut handler = RpcHandler::new(RecordingRuntime::default());
 
-    let prompt = handler
-        .handle(RpcCommand::Prompt {
+    let prompt = handle_collect(
+        &mut handler,
+        RpcCommand::Prompt {
             id: Some("prompt-1".into()),
             message: "hello".into(),
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(
         prompt,
-        RpcResponse::success(
-            Some("prompt-1".into()),
-            RpcResponseResult::Prompt {
-                events: vec![RuntimeEvent::AssistantText {
+        vec![
+            RpcOutput::Event {
+                id: Some("prompt-1".into()),
+                event: RuntimeEvent::AssistantText {
                     text: "echo: hello".into()
-                }]
-            }
-        )
+                },
+            },
+            RpcOutput::Response(RpcResponse::success(
+                Some("prompt-1".into()),
+                RpcResponseResult::Prompt {
+                    session_id: "session-rpc".into(),
+                },
+            )),
+        ]
     );
 
-    let state = handler
-        .handle(RpcCommand::GetState {
+    let state = handle_collect(
+        &mut handler,
+        RpcCommand::GetState {
             id: Some("state-1".into()),
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(
         state,
-        RpcResponse::success(
+        vec![RpcOutput::Response(RpcResponse::success(
             Some("state-1".into()),
             RpcResponseResult::State {
                 state: RpcSessionState {
@@ -205,17 +272,37 @@ async fn handler_dispatches_prompt_state_and_abort() {
                     message_count: 1,
                 }
             }
-        )
+        ))]
     );
 
-    let abort = handler
-        .handle(RpcCommand::Abort {
+    let abort = handle_collect(
+        &mut handler,
+        RpcCommand::Abort {
             id: Some("abort-1".into()),
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(
         abort,
-        RpcResponse::success(Some("abort-1".into()), RpcResponseResult::Abort {})
+        vec![RpcOutput::Response(RpcResponse::success(
+            Some("abort-1".into()),
+            RpcResponseResult::Abort {}
+        ))]
+    );
+
+    let shutdown = handle_collect(
+        &mut handler,
+        RpcCommand::Shutdown {
+            id: Some("shutdown-1".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        shutdown,
+        vec![RpcOutput::Response(RpcResponse::success(
+            Some("shutdown-1".into()),
+            RpcResponseResult::Shutdown {}
+        ))]
     );
 }
 
@@ -226,19 +313,21 @@ async fn handler_maps_runtime_error_response() {
         ..RecordingRuntime::default()
     });
 
-    let response = handler
-        .handle(RpcCommand::Prompt {
+    let response = handle_collect(
+        &mut handler,
+        RpcCommand::Prompt {
             id: Some("prompt-err".into()),
             message: "hello".into(),
-        })
-        .await;
+        },
+    )
+    .await;
 
     assert_eq!(
         response,
-        RpcResponse::error(
+        vec![RpcOutput::Response(RpcResponse::error(
             Some("prompt-err".into()),
             RpcError::coded("prompt failed", "prompt_failed")
-        )
+        ))]
     );
 }
 
@@ -251,14 +340,20 @@ struct RecordingRuntime {
 
 #[async_trait]
 impl RpcRuntime for RecordingRuntime {
-    async fn prompt(&mut self, message: String) -> Result<Vec<RuntimeEvent>, RpcError> {
+    async fn prompt<F>(&mut self, message: String, mut sink: F) -> Result<RpcPromptResult, RpcError>
+    where
+        F: FnMut(RuntimeEvent) -> Result<(), RpcError> + Send,
+    {
         if self.fail_prompt {
             return Err(RpcError::coded("prompt failed", "prompt_failed"));
         }
         self.messages.push(message.clone());
-        Ok(vec![RuntimeEvent::AssistantText {
+        sink(RuntimeEvent::AssistantText {
             text: format!("echo: {message}"),
-        }])
+        })?;
+        Ok(RpcPromptResult {
+            session_id: "session-rpc".into(),
+        })
     }
 
     async fn state(&self) -> Result<RpcSessionState, RpcError> {
@@ -281,4 +376,19 @@ fn fake_model() -> ModelId {
         provider: ProviderId("fake".into()),
         id: "fake-model".into(),
     }
+}
+
+async fn handle_collect<R>(handler: &mut RpcHandler<R>, command: RpcCommand) -> Vec<RpcOutput>
+where
+    R: RpcRuntime,
+{
+    let mut outputs = Vec::new();
+    handler
+        .handle(command, |output| {
+            outputs.push(output);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    outputs
 }

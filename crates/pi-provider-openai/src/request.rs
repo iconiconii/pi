@@ -21,6 +21,7 @@ use crate::{
 pub(crate) fn to_openai_request(request: &ProviderRequest) -> Result<Value, OpenAiError> {
     let wire_request = ResponsesRequest {
         model: request.model.id.clone(),
+        instructions: request.system_prompt.clone(),
         input: convert_messages(&request.messages)?,
         stream: true,
         store: false,
@@ -246,7 +247,24 @@ mod tests {
             json!([{ "type": "input_text", "text": "hello" }])
         );
         assert!(value.get("tools").is_none());
+        assert!(value.get("instructions").is_none());
         assert!(value.get("reasoning").is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn serializes_system_prompt_as_responses_instructions() -> Result<(), OpenAiError> {
+        let mut request = request_with_messages(vec![AiMessage::User(UserMessage {
+            content: UserContent::Text("hello".into()),
+            timestamp: 1,
+        })]);
+        request.system_prompt = Some("Answer tersely.".into());
+
+        let value = to_openai_request(&request)?;
+
+        assert_eq!(value["instructions"], json!("Answer tersely."));
+        assert_eq!(value["input"][0]["role"], json!("user"));
 
         Ok(())
     }
@@ -466,6 +484,7 @@ mod tests {
                 provider: ProviderId("openai".into()),
                 id: "gpt-5".into(),
             },
+            system_prompt: None,
             messages,
             tools: Vec::new(),
             thinking_level: None,

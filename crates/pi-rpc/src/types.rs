@@ -5,18 +5,98 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcCommand {
-    Prompt { id: Option<String>, message: String },
-    GetState { id: Option<String> },
-    Abort { id: Option<String> },
+    Prompt {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        message: String,
+    },
+    GetState {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    Abort {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    Shutdown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
 }
 
 impl RpcCommand {
     #[must_use]
     pub const fn id(&self) -> Option<&String> {
         match self {
-            Self::Prompt { id, .. } | Self::GetState { id } | Self::Abort { id } => id.as_ref(),
+            Self::Prompt { id, .. }
+            | Self::GetState { id }
+            | Self::Abort { id }
+            | Self::Shutdown { id } => id.as_ref(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RpcOutput {
+    Ready {
+        protocol: String,
+    },
+    Event {
+        id: Option<String>,
+        event: RuntimeEvent,
+    },
+    Response(RpcResponse),
+}
+
+impl Serialize for RpcOutput {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Ready { protocol } => RpcOutputWire::Ready {
+                protocol: protocol.clone(),
+            },
+            Self::Event { id, event } => RpcOutputWire::Event {
+                id: id.clone(),
+                event: event.clone(),
+            },
+            Self::Response(response) => RpcOutputWire::Response {
+                response: response.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcOutput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match RpcOutputWire::deserialize(deserializer)? {
+            RpcOutputWire::Ready { protocol } => Ok(Self::Ready { protocol }),
+            RpcOutputWire::Event { id, event } => Ok(Self::Event { id, event }),
+            RpcOutputWire::Response { response } => Ok(Self::Response(response)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RpcOutputWire {
+    Ready {
+        protocol: String,
+    },
+    Event {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        event: RuntimeEvent,
+    },
+    Response {
+        #[serde(flatten)]
+        response: RpcResponse,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,9 +187,21 @@ struct RpcResponseWire {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcResponseResult {
-    Prompt { events: Vec<RuntimeEvent> },
-    State { state: RpcSessionState },
+    Prompt {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    State {
+        state: RpcSessionState,
+    },
     Abort {},
+    Shutdown {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcPromptResult {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

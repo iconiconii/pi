@@ -1,0 +1,32 @@
+[package]
+name = "pi-headless"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+pi-agent-runtime = { path = "../pi-agent-runtime" }
+pi-ai-provider = { path = "../pi-ai-provider" }
+pi-ai-test-support = { path = "../pi-ai-test-support" }
+pi-ai-types = { path = "../pi-ai-types" }
+pi-app-config = { path = "../pi-app-config" }
+pi-auth-config = { path = "../pi-auth-config" }
+pi-model-resolver = { path = "../pi-model-resolver" }
+pi-provider-openai = { path = "../pi-provider-openai" }
+pi-provider-registry = { path = "../pi-provider-registry" }
+pi-rpc = { path = "../pi-rpc" }
+pi-session = { path = "../pi-session" }
+pi-tools = { path = "../pi-tools" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
