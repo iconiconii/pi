@@ -1418,6 +1418,7 @@ dependencies = [
  "futures",
  "pi-agent-runtime",
  "pi-ai-provider",
+ "pi-ai-test-support",
  "pi-ai-types",
  "pi-app-config",
  "pi-app-core",
@@ -1429,6 +1430,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-width 0.2.0",
+ "wiremock",
 ]
 
 [[package]]

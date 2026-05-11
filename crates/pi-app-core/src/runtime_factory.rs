@@ -3,7 +3,7 @@
 use pi_agent_runtime::AgentRuntime;
 use pi_ai_provider::ProviderClient;
 use pi_ai_test_support::EchoProvider;
-use pi_ai_types::model::{ModelId, ProviderId, ThinkingLevel};
+use pi_ai_types::model::{ModelCapabilities, ModelId, ProviderId, ThinkingLevel};
 use pi_app_config::HeadlessSettings;
 use pi_auth_config::{EnvProvider, OpenAiAuthFileEntry};
 use pi_model_resolver::{ModelResolver, RequiredCapability};
@@ -39,6 +39,14 @@ pub struct RuntimeFactoryOptions {
     pub tools: Vec<Box<dyn Tool>>,
     pub thinking_level: ThinkingLevel,
     pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreModelCatalogRow {
+    pub provider_id: String,
+    pub provider_display_name: String,
+    pub model_id: String,
+    pub model_display_name: String,
 }
 
 #[derive(Debug)]
@@ -230,6 +238,34 @@ const fn provider_arg_name(provider: CoreProviderArg) -> &'static str {
     match provider {
         CoreProviderArg::OpenAi => OPENAI_PROVIDER,
     }
+}
+
+#[must_use]
+pub fn list_supported_model_rows() -> Vec<CoreModelCatalogRow> {
+    let registry = ProviderRegistry::builtin();
+    let resolver = ModelResolver::new(registry.clone());
+
+    resolver
+        .list_models()
+        .into_iter()
+        .filter(|entry| is_prompt_capable(entry.capabilities))
+        .filter_map(|entry| {
+            let provider = registry.get(&entry.model.provider).ok()?;
+            Some(CoreModelCatalogRow {
+                provider_id: entry.model.provider.0,
+                provider_display_name: provider.display_name.clone(),
+                model_id: entry.model.id,
+                model_display_name: entry.display_name,
+            })
+        })
+        .collect()
+}
+
+const fn is_prompt_capable(capabilities: ModelCapabilities) -> bool {
+    capabilities.tools
+        || capabilities.vision
+        || capabilities.thinking.is_some()
+        || capabilities.json_output
 }
 
 fn mock_openai_text_runtime(

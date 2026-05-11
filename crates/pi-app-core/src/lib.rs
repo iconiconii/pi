@@ -12,10 +12,14 @@ pub mod tool_policy;
 
 pub use config::{CoreConfig, CoreConfigOptions};
 pub use error::AppCoreError;
-pub use prompt_run::{PreparedPromptRun, PromptRunOptions, prepare_prompt_run};
-pub use runtime_factory::{
-    CoreMockArg, CoreProviderArg, ProviderSelection, RuntimeFactory, RuntimeFactoryOptions,
-    select_provider, select_provider_from_env,
+pub use prompt_run::{
+    PreparedPromptRun, PromptRunOptions, append_runtime_model_change, prepare_prompt_run,
 };
-pub use session::{CoreSession, SessionSelection, select_session};
+pub use runtime_factory::{
+    CoreMockArg, CoreModelCatalogRow, CoreProviderArg, ProviderSelection, RuntimeFactory,
+    RuntimeFactoryOptions, list_supported_model_rows, select_provider, select_provider_from_env,
+};
+pub use session::{
+    CoreSession, CoreSessionSummary, SessionSelection, list_core_sessions, select_session,
+};
 pub use tool_policy::ToolPolicy;

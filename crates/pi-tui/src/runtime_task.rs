@@ -125,6 +125,44 @@ impl RuntimeController {
         }
     }
 
+    /// Verifies that the runtime can be replaced without changing controller state.
+    ///
+    /// # Errors
+    ///
+    /// - `TuiError::BusyPrompt` if a prompt is already in flight.
+    /// - `TuiError::RuntimeLost` if the runtime was lost after a previous task crash.
+    pub fn ensure_idle(&self) -> Result<(), TuiError> {
+        match &self.state {
+            ControllerState::Idle(_) => Ok(()),
+            ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
+            ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
+                message: message.clone(),
+            }),
+        }
+    }
+
+    /// Replaces the owned runtime only when no prompt is running.
+    ///
+    /// # Errors
+    ///
+    /// - `TuiError::BusyPrompt` if a prompt is already in flight.
+    /// - `TuiError::RuntimeLost` if the runtime was lost after a previous task crash.
+    pub fn replace_idle(
+        &mut self,
+        runtime: AgentRuntime<Box<dyn ProviderClient>>,
+    ) -> Result<(), TuiError> {
+        match &self.state {
+            ControllerState::Idle(_) => {
+                self.state = ControllerState::Idle(Box::new(runtime));
+                Ok(())
+            }
+            ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
+            ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
+                message: message.clone(),
+            }),
+        }
+    }
+
     pub fn finish(&mut self, runtime: Box<AgentRuntime<Box<dyn ProviderClient>>>) {
         debug_assert!(
             self.is_running(),

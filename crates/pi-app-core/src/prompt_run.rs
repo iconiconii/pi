@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use pi_agent_runtime::AgentRuntime;
 use pi_ai_provider::ProviderClient;
 use pi_ai_types::model::ThinkingLevel;
 use pi_auth_config::EnvProvider;
+use pi_session::{ModelChangeEntry, SessionEntry};
+use uuid::Uuid;
 
 use crate::{
     AppCoreError, CoreConfig, CoreMockArg, CoreProviderArg, ProviderSelection, RuntimeFactory,
@@ -15,6 +20,7 @@ use crate::{
     system_prompt::{SystemPromptOptions, build_system_prompt},
 };
 
+#[derive(Clone)]
 pub struct PromptRunOptions {
     pub provider: Option<CoreProviderArg>,
     pub mock: Option<CoreMockArg>,
@@ -97,6 +103,30 @@ pub fn prepare_prompt_run(
     })
 }
 
+/// Appends a model-change entry to the runtime's active session.
+///
+/// # Errors
+///
+/// Returns a session persistence error if the entry cannot be appended.
+pub fn append_runtime_model_change<P>(runtime: &mut AgentRuntime<P>) -> Result<(), AppCoreError>
+where
+    P: ProviderClient,
+{
+    let model = runtime.model().clone();
+    let parent_id = runtime.session().last_entry_id().map(str::to_owned);
+    runtime
+        .session_mut()
+        .append(SessionEntry::ModelChange(ModelChangeEntry {
+            id: format!("entry-{}", Uuid::new_v4()),
+            parent_id,
+            timestamp: timestamp(),
+            provider: model.provider.0,
+            model_id: model.id,
+        }))?;
+
+    Ok(())
+}
+
 fn runtime_from_selection(
     selection: ProviderSelection,
     session: pi_session::SessionStore,
@@ -113,4 +143,12 @@ fn runtime_from_selection(
         thinking_level,
         system_prompt,
     })
+}
+
+fn timestamp() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX).to_string()
 }

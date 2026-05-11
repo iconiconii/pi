@@ -12,6 +12,12 @@ pub enum TuiError {
     Io(#[from] io::Error),
     #[error("a prompt is already running")]
     BusyPrompt,
+    #[error("invalid model selector value {value}")]
+    InvalidModelSelection { value: String },
+    #[error("model selection is unavailable for mock sessions")]
+    ModelSelectionUnavailableForMock,
+    #[error("unsupported model provider {provider}")]
+    UnsupportedModelProvider { provider: String },
     #[error("runtime was lost after a task crash and cannot accept new prompts: {message}")]
     RuntimeLost { message: String },
 }

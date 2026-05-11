@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TuiAction {
+    OpenSessionSelector,
+    OpenModelSelector,
     SubmitPrompt,
     InsertNewline,
     AbortPrompt,
@@ -14,6 +16,25 @@ pub enum TuiAction {
     MoveCursorRight,
     MoveCursorStart,
     MoveCursorEnd,
+    ScrollTranscriptPageUp,
+    ScrollTranscriptPageDown,
+    ScrollTranscriptToTop,
+    ScrollTranscriptToBottom,
+    SelectorMoveUp,
+    SelectorMoveDown,
+    SelectorPageUp,
+    SelectorPageDown,
+    SelectorHome,
+    SelectorEnd,
+    SelectorConfirm,
+    SelectorCancel,
+    SelectorDeleteBackward,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub enum KeymapMode {
+    Normal,
+    Selector,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
@@ -27,7 +48,7 @@ pub enum KeymapError {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Keymap {
-    bindings: BTreeMap<String, TuiAction>,
+    bindings: BTreeMap<KeymapMode, BTreeMap<String, TuiAction>>,
 }
 
 impl Keymap {
@@ -42,9 +63,10 @@ impl Keymap {
         I: IntoIterator<Item = (TuiAction, Vec<K>)>,
         K: AsRef<str>,
     {
-        let mut keys_by_action = default_keys_by_action();
+        let mut keys_by_mode = default_keys_by_mode();
 
         for (action, keys) in bindings {
+            let keys_by_action = keys_by_mode.entry(action.default_mode()).or_default();
             keys_by_action.insert(
                 action,
                 keys.into_iter()
@@ -53,50 +75,105 @@ impl Keymap {
             );
         }
 
-        Self::from_keys_by_action(keys_by_action)
+        Self::from_keys_by_mode(keys_by_mode)
     }
 
     #[must_use]
     pub fn resolve(&self, key_id: &str) -> Option<TuiAction> {
-        self.bindings.get(&normalize_key_id(key_id)).copied()
+        self.resolve_in_mode(key_id, KeymapMode::Normal)
     }
 
-    fn from_keys_by_action(
-        keys_by_action: BTreeMap<TuiAction, Vec<String>>,
+    #[must_use]
+    pub fn resolve_in_mode(&self, key_id: &str, mode: KeymapMode) -> Option<TuiAction> {
+        self.bindings
+            .get(&mode)?
+            .get(&normalize_key_id(key_id))
+            .copied()
+    }
+
+    fn from_keys_by_mode(
+        keys_by_mode: BTreeMap<KeymapMode, BTreeMap<TuiAction, Vec<String>>>,
     ) -> Result<Self, KeymapError> {
         let mut bindings = BTreeMap::new();
-        let mut claims: BTreeMap<String, Vec<TuiAction>> = BTreeMap::new();
 
-        for (action, keys) in keys_by_action {
-            for key in keys {
-                claims.entry(key).or_default().push(action);
-            }
-        }
+        for (mode, keys_by_action) in keys_by_mode {
+            let mut mode_bindings = BTreeMap::new();
+            let mut claims: BTreeMap<String, Vec<TuiAction>> = BTreeMap::new();
 
-        for (key, actions) in claims {
-            if actions.len() > 1 {
-                return Err(KeymapError::DuplicateBinding { key, actions });
+            for (action, keys) in keys_by_action {
+                for key in keys {
+                    claims.entry(key).or_default().push(action);
+                }
             }
 
-            let Some(action) = actions.first() else {
-                continue;
-            };
-            bindings.insert(key, *action);
+            for (key, actions) in claims {
+                if actions.len() > 1 {
+                    return Err(KeymapError::DuplicateBinding { key, actions });
+                }
+
+                let Some(action) = actions.first() else {
+                    continue;
+                };
+                mode_bindings.insert(key, *action);
+            }
+
+            bindings.insert(mode, mode_bindings);
         }
 
         Ok(Self { bindings })
     }
 }
 
+impl TuiAction {
+    const fn default_mode(self) -> KeymapMode {
+        match self {
+            Self::SelectorMoveUp
+            | Self::SelectorMoveDown
+            | Self::SelectorPageUp
+            | Self::SelectorPageDown
+            | Self::SelectorHome
+            | Self::SelectorEnd
+            | Self::SelectorConfirm
+            | Self::SelectorCancel
+            | Self::SelectorDeleteBackward => KeymapMode::Selector,
+            Self::OpenSessionSelector
+            | Self::OpenModelSelector
+            | Self::SubmitPrompt
+            | Self::InsertNewline
+            | Self::AbortPrompt
+            | Self::Quit
+            | Self::ClearInput
+            | Self::DeleteBackward
+            | Self::MoveCursorLeft
+            | Self::MoveCursorRight
+            | Self::MoveCursorStart
+            | Self::MoveCursorEnd
+            | Self::ScrollTranscriptPageUp
+            | Self::ScrollTranscriptPageDown
+            | Self::ScrollTranscriptToTop
+            | Self::ScrollTranscriptToBottom => KeymapMode::Normal,
+        }
+    }
+}
+
 impl Default for Keymap {
     fn default() -> Self {
-        Self::from_keys_by_action(default_keys_by_action())
+        Self::from_keys_by_mode(default_keys_by_mode())
             .expect("default TUI keymap should not contain duplicate bindings")
     }
 }
 
-fn default_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
+fn default_keys_by_mode() -> BTreeMap<KeymapMode, BTreeMap<TuiAction, Vec<String>>> {
     BTreeMap::from([
+        (KeymapMode::Normal, default_normal_keys_by_action()),
+        (KeymapMode::Selector, default_selector_keys_by_action()),
+    ])
+}
+
+fn default_normal_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
+    BTreeMap::from([
+        (TuiAction::OpenSessionSelector, keys(["ctrl+s"])),
+        (TuiAction::OpenModelSelector, keys(["ctrl+m", "alt+m"])),
         (TuiAction::SubmitPrompt, keys(["enter"])),
         (TuiAction::InsertNewline, keys(["shift+enter"])),
         (TuiAction::AbortPrompt, keys(["escape"])),
@@ -107,6 +184,24 @@ fn default_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
         (TuiAction::MoveCursorRight, keys(["right", "ctrl+f"])),
         (TuiAction::MoveCursorStart, keys(["home", "ctrl+a"])),
         (TuiAction::MoveCursorEnd, keys(["end", "ctrl+e"])),
+        (TuiAction::ScrollTranscriptPageUp, keys(["pageup"])),
+        (TuiAction::ScrollTranscriptPageDown, keys(["pagedown"])),
+        (TuiAction::ScrollTranscriptToTop, keys(["ctrl+home"])),
+        (TuiAction::ScrollTranscriptToBottom, keys(["ctrl+end"])),
+    ])
+}
+
+fn default_selector_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
+    BTreeMap::from([
+        (TuiAction::SelectorMoveUp, keys(["up"])),
+        (TuiAction::SelectorMoveDown, keys(["down"])),
+        (TuiAction::SelectorPageUp, keys(["pageup"])),
+        (TuiAction::SelectorPageDown, keys(["pagedown"])),
+        (TuiAction::SelectorHome, keys(["home"])),
+        (TuiAction::SelectorEnd, keys(["end"])),
+        (TuiAction::SelectorConfirm, keys(["enter"])),
+        (TuiAction::SelectorCancel, keys(["escape"])),
+        (TuiAction::SelectorDeleteBackward, keys(["backspace"])),
     ])
 }
 

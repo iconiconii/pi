@@ -34,6 +34,16 @@ pub struct CoreSessionGuard {
     _temp_session: Option<TempSession>,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CoreSessionSummary {
+    pub id: String,
+    pub path: PathBuf,
+    pub cwd: String,
+    pub created_at: String,
+    pub message_count: usize,
+    pub name: Option<String>,
+}
+
 impl CoreSession {
     #[must_use]
     pub fn into_parts(self) -> (SessionStore, Option<PathBuf>, bool, CoreSessionGuard) {
@@ -46,6 +56,27 @@ impl CoreSession {
             },
         )
     }
+}
+
+/// Lists valid saved sessions in newest-first order.
+///
+/// # Errors
+///
+/// Returns an error when the session directory cannot be read.
+pub fn list_core_sessions(
+    session_dir: impl AsRef<Path>,
+) -> Result<Vec<CoreSessionSummary>, AppCoreError> {
+    Ok(pi_session::list_sessions(session_dir)?
+        .into_iter()
+        .map(|session| CoreSessionSummary {
+            id: session.id,
+            path: session.path,
+            cwd: session.cwd,
+            created_at: session.created_at,
+            message_count: session.message_count,
+            name: session.name,
+        })
+        .collect())
 }
 
 /// Selects, creates, or forks the session store for a run.

@@ -14,7 +14,7 @@ pub struct CoreConfigOptions {
     pub path_env: PathEnv,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub cwd: PathBuf,
     pub paths: AgentPaths,

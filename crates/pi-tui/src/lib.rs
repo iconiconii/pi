@@ -3,9 +3,10 @@
 
 use std::{io::stdout, path::PathBuf, process::ExitCode, time::Duration};
 
+use app::{AppCommand, SelectorKind};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use event_loop::{TuiCoreOptions, TuiSession};
-use keymap::{Keymap, TuiAction};
+use keymap::{Keymap, KeymapMode, TuiAction};
 use pi_ai_types::model::ThinkingLevel;
 use pi_app_config::PathEnv;
 use pi_app_core::{
@@ -23,9 +24,11 @@ pub mod event_loop;
 pub mod input;
 pub mod keymap;
 pub mod runtime_task;
+pub mod selector;
 pub mod terminal;
 pub mod transcript;
 pub mod view;
+pub mod viewport;
 
 pub use error::TuiError;
 pub use pi_app_core::{
@@ -187,8 +190,14 @@ fn handle_key(
     runtime_tx: &mpsc::UnboundedSender<RuntimeTaskMessage>,
     pending_exit: &mut bool,
 ) -> bool {
+    let mode = if session.app().selector_overlay().is_some() {
+        KeymapMode::Selector
+    } else {
+        KeymapMode::Normal
+    };
+
     if let Some(key_id) = key_id(&key) {
-        if let Some(action) = keymap.resolve(&key_id) {
+        if let Some(action) = keymap.resolve_in_mode(&key_id, mode) {
             return handle_action(session, action, runtime_tx, pending_exit);
         }
     }
@@ -198,7 +207,11 @@ fn handle_key(
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            session.app_mut().input_mut().insert(&character.to_string());
+            if mode == KeymapMode::Selector {
+                session.app_mut().push_selector_query_char(character);
+            } else {
+                session.app_mut().input_mut().insert(&character.to_string());
+            }
         }
     }
 
@@ -229,14 +242,59 @@ fn handle_action(
                 *pending_exit = true;
                 false
             } else {
-                session.app_mut().apply_action(action);
+                let _ = session.app_mut().apply_action(action);
                 true
             }
         }
-        other => {
-            session.app_mut().apply_action(other);
+        TuiAction::OpenSessionSelector => {
+            if let Err(error) = session.open_session_selector() {
+                session.app_mut().fail_prompt(error.to_string());
+            }
             false
         }
+        TuiAction::OpenModelSelector => {
+            if let Err(error) = session.open_model_selector() {
+                session.app_mut().fail_prompt(error.to_string());
+            }
+            false
+        }
+        TuiAction::SelectorConfirm => {
+            handle_selector_confirm(session);
+            false
+        }
+        other => {
+            let _ = session.app_mut().apply_action(other);
+            false
+        }
+    }
+}
+
+fn handle_selector_confirm(session: &mut TuiSession) {
+    let Some(command) = session.app().selected_selector_command() else {
+        return;
+    };
+
+    match command {
+        AppCommand::ConfirmSelector {
+            kind: SelectorKind::Session,
+            value,
+        } => match session.confirm_session_selection(value, &ProcessEnv) {
+            Ok(()) | Err(TuiError::BusyPrompt) => {}
+            Err(error) => session.app_mut().fail_prompt(error.to_string()),
+        },
+        AppCommand::ConfirmSelector {
+            kind: SelectorKind::Model,
+            value,
+        } => match session.confirm_model_selection(value, &ProcessEnv) {
+            Ok(()) | Err(TuiError::BusyPrompt) => {}
+            Err(error) => session.app_mut().fail_prompt(error.to_string()),
+        },
+        AppCommand::SubmitPrompt { .. }
+        | AppCommand::AbortPrompt
+        | AppCommand::Quit
+        | AppCommand::OpenSessionSelector
+        | AppCommand::OpenModelSelector
+        | AppCommand::CancelSelector { .. } => {}
     }
 }
 
@@ -247,8 +305,12 @@ fn key_id(key: &KeyEvent) -> Option<String> {
         KeyCode::Esc => "escape".to_owned(),
         KeyCode::Backspace => "backspace".to_owned(),
         KeyCode::Delete => "delete".to_owned(),
+        KeyCode::Up => "up".to_owned(),
+        KeyCode::Down => "down".to_owned(),
         KeyCode::Left => "left".to_owned(),
         KeyCode::Right => "right".to_owned(),
+        KeyCode::PageUp => "pageup".to_owned(),
+        KeyCode::PageDown => "pagedown".to_owned(),
         KeyCode::Home => "home".to_owned(),
         KeyCode::End => "end".to_owned(),
         KeyCode::Char(character)

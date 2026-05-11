@@ -22,7 +22,7 @@ fn idle_app_renders_transcript_input_and_footer() {
 fn running_app_renders_running_status() {
     let mut app = TuiApp::new("openai-text", "openai-text");
     app.input_mut().insert("hello");
-    app.apply_action(TuiAction::SubmitPrompt);
+    let _ = app.apply_action(TuiAction::SubmitPrompt);
 
     let screen = render_to_string(&app, 80, 12);
 
@@ -60,7 +60,108 @@ fn footer_includes_provider_model_and_key_hints() {
     assert!(screen.contains("openai-text/openai-text"));
     assert!(screen.contains("Enter submit"));
     assert!(screen.contains("Esc abort"));
+    assert!(screen.contains("Alt+M models"));
     assert!(screen.contains("Ctrl+D quit"));
+}
+
+#[test]
+fn long_transcript_renders_tail_when_following() {
+    let app = app_with_many_entries();
+
+    let screen = render_to_string(&app, 80, 14);
+
+    assert!(screen.contains("prompt 39"));
+    assert!(screen.contains("answer 39"));
+    assert!(!screen.contains("prompt 0"));
+}
+
+#[test]
+fn scrolled_transcript_renders_older_content() {
+    let mut app = app_with_many_entries();
+    let _ = app.apply_action(TuiAction::ScrollTranscriptPageUp);
+
+    let screen = render_to_string(&app, 80, 14);
+
+    assert!(screen.contains("prompt 34") || screen.contains("answer 34"));
+    assert!(!screen.contains("prompt 39"));
+    assert!(!screen.contains("answer 39"));
+}
+
+#[test]
+fn page_down_after_scroll_to_top_moves_downward() {
+    let mut app = app_with_many_entries();
+
+    let _ = app.apply_action(TuiAction::ScrollTranscriptToTop);
+    let top_screen = render_to_string(&app, 80, 14);
+    let _ = app.apply_action(TuiAction::ScrollTranscriptPageDown);
+    let page_down_screen = render_to_string(&app, 80, 14);
+
+    assert!(top_screen.contains("prompt 0"));
+    assert!(!page_down_screen.contains("prompt 0"));
+    assert!(page_down_screen.contains("prompt 5") || page_down_screen.contains("answer 5"));
+    assert!(!page_down_screen.contains("prompt 39"));
+}
+
+#[test]
+fn selector_rows_render() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_session_selector(vec![
+        "first session".to_owned(),
+        "second session".to_owned(),
+    ]);
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("Session Selector"));
+    assert!(screen.contains("first session"));
+    assert!(screen.contains("second session"));
+}
+
+#[test]
+fn selected_row_render() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_model_selector(vec!["small".to_owned(), "large".to_owned()]);
+    let _ = app.apply_action(TuiAction::SelectorMoveDown);
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("> large"));
+}
+
+#[test]
+fn query_render() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_model_selector(vec!["small".to_owned(), "large".to_owned()]);
+    app.push_selector_query_char('r');
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("Query: r"));
+    assert!(screen.contains("large"));
+    assert!(!screen.contains("small"));
+}
+
+#[test]
+fn empty_state_render() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_model_selector(vec!["small".to_owned()]);
+    app.push_selector_query_char('z');
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("No matches"));
+}
+
+#[test]
+fn selector_narrow_width_does_not_overflow_or_panic() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_model_selector(vec![
+        "a very long selector row that must be clipped before rendering".to_owned(),
+    ]);
+
+    let screen = render_to_string(&app, 16, 8);
+
+    assert!(!screen.is_empty());
 }
 
 fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
@@ -71,4 +172,18 @@ fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
         .expect("draw should succeed");
 
     terminal.backend().to_string()
+}
+
+fn app_with_many_entries() -> TuiApp {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    for index in 0..40 {
+        app.begin_prompt(format!("prompt {index}"));
+        app.apply_runtime_event(pi_ai_types::runtime::RuntimeEvent::AssistantText {
+            text: format!("answer {index}"),
+        });
+        app.apply_runtime_event(pi_ai_types::runtime::RuntimeEvent::Stop {
+            reason: pi_ai_types::stream::StopReason::Stop,
+        });
+    }
+    app
 }

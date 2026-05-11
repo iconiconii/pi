@@ -24,6 +24,8 @@ unicode-width.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 futures.workspace = true
+pi-ai-test-support = { path = "../pi-ai-test-support" }
 pi-session = { path = "../pi-session" }
 serde_json.workspace = true
 tempfile.workspace = true
+wiremock.workspace = true
