@@ -49,6 +49,173 @@ fn mock_openai_text_print_mode_supports_no_session() {
 }
 
 #[test]
+fn list_models_text_does_not_require_auth_or_prompt() {
+    let output = pi(["--list-models"]);
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("gpt-5"));
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn list_models_json_does_not_require_auth_or_prompt() {
+    let output = pi(["--mode", "json", "--list-models"]);
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("stdout should be JSON");
+    assert_eq!(value["type"], "model_list");
+    assert!(
+        value["models"]
+            .as_array()
+            .is_some_and(|models| { models.iter().any(|model| model["modelId"] == "gpt-5") })
+    );
+}
+
+#[test]
+fn config_check_text_reports_missing_auth_without_prompt() {
+    let output = pi(["--config-check"]);
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+    assert!(stdout(&output).contains("OpenAI auth: missing"));
+}
+
+#[test]
+fn config_check_json_reports_env_auth_without_leaking_secret() {
+    let output = isolated_command()
+        .args(["--mode", "json", "--config-check"])
+        .env("OPENAI_API_KEY", CLI_API_KEY)
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+    assert!(!stdout(&output).contains(CLI_API_KEY));
+
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("stdout should be JSON");
+    assert_eq!(value["type"], "config_check");
+    assert_eq!(value["openaiAuth"]["present"], true);
+    assert_eq!(value["openaiAuth"]["selectedSource"], "environment");
+}
+
+#[test]
+fn list_sessions_text_lists_rust_session() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    write_smoke_session(&temp.path().join("session-smoke.jsonl"), "session-smoke");
+
+    let output = isolated_command()
+        .arg("--session-dir")
+        .arg(temp.path())
+        .arg("--list-sessions")
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+    assert!(stdout(&output).contains("session-smoke"));
+}
+
+#[test]
+fn show_session_json_reports_metadata() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    write_smoke_session(&temp.path().join("session-smoke.jsonl"), "session-smoke");
+
+    let output = isolated_command()
+        .args(["--mode", "json", "--show-session", "session-smoke"])
+        .arg("--session-dir")
+        .arg(temp.path())
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("stdout should be JSON");
+    assert_eq!(value["type"], "session");
+    assert_eq!(value["session"]["id"], "session-smoke");
+}
+
+#[test]
+fn export_session_text_prints_active_branch() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    write_smoke_session(&temp.path().join("session-smoke.jsonl"), "session-smoke");
+
+    let output = isolated_command()
+        .args(["--export-session", "session-smoke"])
+        .arg("--session-dir")
+        .arg(temp.path())
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+    assert!(stdout(&output).contains("# Session session-smoke"));
+    assert!(stdout(&output).contains("## user\nhello"));
+    assert!(stdout(&output).contains("## assistant\nworld"));
+}
+
+#[test]
+fn export_session_json_mode_text_format_wraps_text_payload() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    write_smoke_session(&temp.path().join("session-smoke.jsonl"), "session-smoke");
+
+    let output = isolated_command()
+        .args(["--mode", "json", "--export-session", "session-smoke"])
+        .arg("--session-dir")
+        .arg(temp.path())
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stderr(&output), "");
+
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("stdout should be JSON");
+    assert_eq!(value["type"], "session_export");
+    assert_eq!(value["format"], "text");
+    assert_eq!(value["session"]["id"], "session-smoke");
+    assert!(
+        value["content"]
+            .as_str()
+            .unwrap()
+            .contains("## assistant\nworld")
+    );
+}
+
+#[test]
 fn mock_openai_text_json_mode_emits_session_event_and_result_envelopes() {
     let output = pi(["--mock", "openai-text", "--mode", "json", "hello"]);
 
@@ -166,6 +333,17 @@ fn mock_openai_text_rpc_mode_handles_prompt_get_state_and_shutdown() {
             && value["result"]["state"]["model"]["provider"] == "openai-text"
             && value["result"]["state"]["model"]["id"] == "openai-text"
     }));
+    let state = lines
+        .iter()
+        .find(|value| value["type"] == "response" && value["id"] == "state-1")
+        .expect("state response should be present");
+    assert_eq!(state["result"]["state"]["protocolVersion"], "pi-rpc-v0");
+    assert!(state["result"]["state"]["sessionPath"].as_str().is_some());
+    assert!(state["result"]["state"]["cwd"].as_str().is_some());
+    assert_eq!(state["result"]["state"]["providerId"], "openai-text");
+    assert_eq!(state["result"]["state"]["modelId"], "openai-text");
+    assert!(state["result"]["state"]["toolNames"].as_array().is_some());
+    assert_eq!(state["result"]["state"]["activePrompt"], false);
     assert!(lines.iter().any(|value| {
         value
             == &json!({
@@ -533,6 +711,67 @@ fn session_json_lines(path: &PathBuf) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("session line should be JSON"))
         .collect()
+}
+
+fn write_smoke_session(path: &std::path::Path, id: &str) {
+    let header = json!({
+        "type": "session",
+        "version": 2,
+        "id": id,
+        "timestamp": "2026-05-10T00:00:00.000Z",
+        "cwd": "/tmp/pi-project"
+    });
+    let user = json!({
+        "type": "message",
+        "id": "root",
+        "parentId": null,
+        "timestamp": "2026-05-10T00:00:01.000Z",
+        "message": {
+            "role": "user",
+            "content": "hello",
+            "timestamp": 123
+        }
+    });
+    let assistant = json!({
+        "type": "message",
+        "id": "active-leaf",
+        "parentId": "root",
+        "timestamp": "2026-05-10T00:00:02.000Z",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "world"}],
+            "api": "fake",
+            "provider": "fake",
+            "model": "fake-model",
+            "diagnostics": [],
+            "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                    "input": 0.0,
+                    "output": 0.0,
+                    "cacheRead": 0.0,
+                    "cacheWrite": 0.0,
+                    "total": 0.0
+                }
+            },
+            "stopReason": "stop",
+            "timestamp": 124
+        }
+    });
+    fs::write(
+        path,
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&header).unwrap(),
+            serde_json::to_string(&user).unwrap(),
+            serde_json::to_string(&assistant).unwrap()
+        ),
+    )
+    .expect("write smoke session");
 }
 
 fn stdout(output: &Output) -> String {

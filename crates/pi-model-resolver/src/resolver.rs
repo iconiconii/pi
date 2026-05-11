@@ -24,6 +24,28 @@ pub struct ResolvedModel {
     pub capabilities: ModelCapabilities,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCatalogEntry {
+    pub model: ModelId,
+    pub display_name: String,
+    pub capabilities: ModelCapabilities,
+    pub source: ModelCatalogSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCatalogSource {
+    Builtin,
+}
+
+impl ModelCatalogSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
 impl ModelResolver {
     #[must_use]
     pub const fn new(registry: ProviderRegistry) -> Self {
@@ -40,6 +62,28 @@ impl ModelResolver {
     /// not in static metadata.
     pub fn resolve(&self, model: &str) -> Result<ResolvedModel, ModelResolverError> {
         self.resolve_model(parse_model_id(model)?)
+    }
+
+    #[must_use]
+    pub fn list_models(&self) -> Vec<ModelCatalogEntry> {
+        let provider = ProviderId(OPENAI_PROVIDER.into());
+
+        if self.registry.get(&provider).is_err() {
+            return Vec::new();
+        }
+
+        openai_model_catalog()
+            .into_iter()
+            .map(|metadata| ModelCatalogEntry {
+                model: ModelId {
+                    provider: provider.clone(),
+                    id: metadata.id.into(),
+                },
+                display_name: metadata.display_name.into(),
+                capabilities: metadata.capabilities,
+                source: ModelCatalogSource::Builtin,
+            })
+            .collect()
     }
 
     /// Resolves a structured model ID.
@@ -154,31 +198,60 @@ fn static_model_capabilities(model: &ModelId) -> Option<ModelCapabilities> {
 }
 
 fn openai_model_capabilities(model: &str) -> Option<ModelCapabilities> {
-    match model {
-        "gpt-5" => Some(ModelCapabilities {
-            tools: true,
-            vision: true,
-            thinking: Some(ThinkingLevel::High),
-            json_output: true,
-        }),
-        "gpt-5-mini" => Some(ModelCapabilities {
-            tools: true,
-            vision: true,
-            thinking: Some(ThinkingLevel::Medium),
-            json_output: true,
-        }),
-        "gpt-5-nano" => Some(ModelCapabilities {
-            tools: true,
-            vision: true,
-            thinking: Some(ThinkingLevel::Low),
-            json_output: true,
-        }),
-        "text-embedding-3-small" => Some(ModelCapabilities {
-            tools: false,
-            vision: false,
-            thinking: None,
-            json_output: false,
-        }),
-        _ => None,
-    }
+    openai_model_catalog()
+        .into_iter()
+        .find(|metadata| metadata.id == model)
+        .map(|metadata| metadata.capabilities)
+}
+
+#[derive(Clone, Copy)]
+struct StaticModelMetadata {
+    id: &'static str,
+    display_name: &'static str,
+    capabilities: ModelCapabilities,
+}
+
+fn openai_model_catalog() -> [StaticModelMetadata; 4] {
+    [
+        StaticModelMetadata {
+            id: "gpt-5",
+            display_name: "GPT-5",
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: true,
+                thinking: Some(ThinkingLevel::High),
+                json_output: true,
+            },
+        },
+        StaticModelMetadata {
+            id: "gpt-5-mini",
+            display_name: "GPT-5 Mini",
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: true,
+                thinking: Some(ThinkingLevel::Medium),
+                json_output: true,
+            },
+        },
+        StaticModelMetadata {
+            id: "gpt-5-nano",
+            display_name: "GPT-5 Nano",
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: true,
+                thinking: Some(ThinkingLevel::Low),
+                json_output: true,
+            },
+        },
+        StaticModelMetadata {
+            id: "text-embedding-3-small",
+            display_name: "Text Embedding 3 Small",
+            capabilities: ModelCapabilities {
+                tools: false,
+                vision: false,
+                thinking: None,
+                json_output: false,
+            },
+        },
+    ]
 }

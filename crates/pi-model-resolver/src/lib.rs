@@ -5,4 +5,6 @@ pub mod error;
 pub mod resolver;
 
 pub use error::ModelResolverError;
-pub use resolver::{ModelResolver, RequiredCapability, ResolvedModel};
+pub use resolver::{
+    ModelCatalogEntry, ModelCatalogSource, ModelResolver, RequiredCapability, ResolvedModel,
+};

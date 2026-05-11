@@ -17,6 +17,17 @@ fn builtin_registry_registers_openai_provider() {
 }
 
 #[test]
+fn builtin_providers_are_listed_in_stable_order() {
+    let registry = ProviderRegistry::builtin();
+
+    let providers = registry.providers();
+
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].id, ProviderId("openai".into()));
+    assert_eq!(providers[0].display_name, "OpenAI");
+}
+
+#[test]
 fn unknown_provider_returns_typed_error() {
     let registry = ProviderRegistry::builtin();
 

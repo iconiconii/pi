@@ -134,6 +134,40 @@ fn validates_multiple_typed_capabilities_for_requested_model() {
     assert_eq!(resolved_model.model, model_id("openai", "gpt-5"));
 }
 
+#[test]
+fn builtin_models_are_listed_in_stable_order() {
+    let model_resolver = resolver();
+
+    let models = model_resolver.list_models();
+    let ids = models
+        .iter()
+        .map(|entry| entry.model.id.as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        ids,
+        vec![
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "text-embedding-3-small",
+        ]
+    );
+}
+
+#[test]
+fn listed_model_capabilities_match_resolve() {
+    let model_resolver = resolver();
+
+    for entry in model_resolver.list_models() {
+        let resolved = model_resolver
+            .resolve_model(entry.model.clone())
+            .expect("listed model should resolve");
+
+        assert_eq!(entry.capabilities, resolved.capabilities);
+    }
+}
+
 fn resolver() -> ModelResolver {
     ModelResolver::new(ProviderRegistry::builtin())
 }

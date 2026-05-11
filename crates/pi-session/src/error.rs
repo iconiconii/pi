@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -27,4 +28,13 @@ pub enum SessionError {
     BranchCycle { id: String },
     #[error("session branch contains duplicate entry id {id}")]
     DuplicateEntryId { id: String },
+    #[error("invalid session selector {selector}")]
+    InvalidSessionSelector { selector: String },
+    #[error("session selector {selector} did not match any session in {session_dir}")]
+    SessionNotFound {
+        selector: String,
+        session_dir: PathBuf,
+    },
+    #[error("session selector {selector} matched multiple sessions")]
+    AmbiguousSessionSelector { selector: String },
 }

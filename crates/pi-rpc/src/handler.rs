@@ -105,7 +105,12 @@ where
                 response
             }
             RpcCommand::GetState { .. } => match self.runtime.state().await {
-                Ok(state) => RpcResponse::success(id, RpcResponseResult::State { state }),
+                Ok(state) => RpcResponse::success(
+                    id,
+                    RpcResponseResult::State {
+                        state: Box::new(state),
+                    },
+                ),
                 Err(error) => RpcResponse::error(id, error),
             },
             RpcCommand::Abort { .. } => match self.runtime.abort().await {

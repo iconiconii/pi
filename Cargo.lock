@@ -1020,6 +1020,7 @@ version = "0.0.0"
 dependencies = [
  "pi-headless",
  "serde_json",
+ "tempfile",
  "tokio",
  "wiremock",
 ]
@@ -1046,6 +1047,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
  "uuid",
 ]
 

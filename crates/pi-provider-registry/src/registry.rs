@@ -48,6 +48,7 @@ impl ProviderCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderDescriptor {
     pub id: ProviderId,
+    pub display_name: String,
     pub capabilities: ProviderCapabilities,
 }
 
@@ -67,6 +68,7 @@ impl ProviderRegistry {
     pub fn builtin() -> Self {
         let openai = ProviderDescriptor {
             id: ProviderId(OPENAI_PROVIDER.into()),
+            display_name: "OpenAI".into(),
             capabilities: ProviderCapabilities::new([
                 ProviderCapability::Streaming,
                 ProviderCapability::Tools,
@@ -78,6 +80,13 @@ impl ProviderRegistry {
         let providers = HashMap::from([(openai.id.clone(), openai)]);
 
         Self { providers }
+    }
+
+    #[must_use]
+    pub fn providers(&self) -> Vec<ProviderDescriptor> {
+        let mut providers = self.providers.values().cloned().collect::<Vec<_>>();
+        providers.sort_by(|left, right| left.id.0.cmp(&right.id.0));
+        providers
     }
 
     /// Returns a registered provider descriptor.

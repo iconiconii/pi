@@ -72,12 +72,7 @@ async fn handles_get_state() {
         Some(&RpcOutput::Response(RpcResponse::success(
             Some("state-1".into()),
             RpcResponseResult::State {
-                state: RpcSessionState {
-                    session_id: "session-rpc".into(),
-                    model: fake_model(),
-                    thinking_level: ThinkingLevel::Medium,
-                    message_count: 1,
-                }
+                state: Box::new(rpc_state(1))
             },
         )))
     );
@@ -119,12 +114,7 @@ async fn malformed_json_response_does_not_kill_loop() {
             RpcOutput::Response(RpcResponse::success(
                 Some("state-after-bad-json".into()),
                 RpcResponseResult::State {
-                    state: RpcSessionState {
-                        session_id: "session-rpc".into(),
-                        model: fake_model(),
-                        thinking_level: ThinkingLevel::Medium,
-                        message_count: 0,
-                    }
+                    state: Box::new(rpc_state(0))
                 },
             )),
         ]
@@ -172,12 +162,7 @@ async fn unknown_command_response_does_not_kill_loop() {
             RpcOutput::Response(RpcResponse::success(
                 Some("state-after-unknown".into()),
                 RpcResponseResult::State {
-                    state: RpcSessionState {
-                        session_id: "session-rpc".into(),
-                        model: fake_model(),
-                        thinking_level: ThinkingLevel::Medium,
-                        message_count: 0,
-                    }
+                    state: Box::new(rpc_state(0))
                 },
             )),
         ]
@@ -351,12 +336,7 @@ async fn keeps_command_level_errors_inside_responses_without_killing_loop() {
             RpcOutput::Response(RpcResponse::success(
                 Some("state-after-error".into()),
                 RpcResponseResult::State {
-                    state: RpcSessionState {
-                        session_id: "session-rpc".into(),
-                        model: fake_model(),
-                        thinking_level: ThinkingLevel::Medium,
-                        message_count: 0,
-                    }
+                    state: Box::new(rpc_state(0))
                 },
             )),
         ]
@@ -424,14 +404,7 @@ impl RpcRuntime for RecordingRuntime {
         'life0: 'async_trait,
         Self: Sync + 'async_trait,
     {
-        Box::pin(async move {
-            Ok(RpcSessionState {
-                session_id: "session-rpc".into(),
-                model: fake_model(),
-                thinking_level: ThinkingLevel::Medium,
-                message_count: self.messages.len(),
-            })
-        })
+        Box::pin(async move { Ok(rpc_state(self.messages.len())) })
     }
 
     fn abort<'life0, 'async_trait>(
@@ -485,14 +458,7 @@ impl RpcRuntime for SlowAbortRuntime {
         'life0: 'async_trait,
         Self: Sync + 'async_trait,
     {
-        Box::pin(async move {
-            Ok(RpcSessionState {
-                session_id: "session-rpc".into(),
-                model: fake_model(),
-                thinking_level: ThinkingLevel::Medium,
-                message_count: 0,
-            })
-        })
+        Box::pin(async move { Ok(rpc_state(0)) })
     }
 
     fn abort<'life0, 'async_trait>(
@@ -520,5 +486,21 @@ fn fake_model() -> ModelId {
     ModelId {
         provider: ProviderId("fake".into()),
         id: "fake-model".into(),
+    }
+}
+
+fn rpc_state(message_count: usize) -> RpcSessionState {
+    RpcSessionState {
+        session_id: "session-rpc".into(),
+        model: fake_model(),
+        thinking_level: ThinkingLevel::Medium,
+        message_count,
+        protocol_version: None,
+        session_path: None,
+        cwd: None,
+        provider_id: None,
+        model_id: None,
+        tool_names: Vec::new(),
+        active_prompt: None,
     }
 }

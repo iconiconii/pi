@@ -1,4 +1,7 @@
-use std::fs;
+use std::{
+    fs::{self, File, FileTimes},
+    time::{Duration, SystemTime},
+};
 
 use pi_ai_types::message::AiMessage;
 use pi_ai_types::{
@@ -9,6 +12,7 @@ use pi_ai_types::{
 };
 use pi_session::{MessageEntry, SessionEntry, SessionHeader, SessionStore};
 use pi_session::{ModelChangeEntry, SessionError, SessionInfoEntry};
+use pi_session::{list_sessions, resolve_session};
 
 #[test]
 fn path_returns_backing_path() {
@@ -19,6 +23,85 @@ fn path_returns_backing_path() {
         SessionStore::create(&path, session_header("session-path")).expect("create session store");
 
     assert_eq!(store.path(), path.as_path());
+}
+
+#[test]
+fn list_sessions_sorts_by_modified_time_descending() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let older = temp_dir.path().join("older.jsonl");
+    let newer = temp_dir.path().join("newer.jsonl");
+    SessionStore::create(&older, session_header("older-session")).expect("create older");
+    SessionStore::create(&newer, session_header("newer-session")).expect("create newer");
+    set_modified(&older, SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+    set_modified(&newer, SystemTime::UNIX_EPOCH + Duration::from_secs(20));
+
+    let sessions = list_sessions(temp_dir.path()).expect("list sessions");
+
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].id, "newer-session");
+    assert_eq!(sessions[1].id, "older-session");
+    assert_eq!(sessions[0].path, newer);
+}
+
+#[test]
+fn resolve_session_accepts_absolute_path() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("explicit.jsonl");
+    SessionStore::create(&path, session_header("explicit-session")).expect("create session");
+
+    let resolved = resolve_session(temp_dir.path(), path.to_str().unwrap()).expect("resolve path");
+
+    assert_eq!(resolved, path);
+}
+
+#[test]
+fn resolve_session_accepts_exact_id() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("session-file.jsonl");
+    SessionStore::create(&path, session_header("exact-session")).expect("create session");
+
+    let resolved = resolve_session(temp_dir.path(), "exact-session").expect("resolve id");
+
+    assert_eq!(resolved, path);
+}
+
+#[test]
+fn resolve_session_accepts_unambiguous_partial_id() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("first.jsonl");
+    SessionStore::create(&path, session_header("abcdef-session")).expect("create first");
+    SessionStore::create(
+        temp_dir.path().join("second.jsonl"),
+        session_header("123456-session"),
+    )
+    .expect("create second");
+
+    let resolved = resolve_session(temp_dir.path(), "abcdef").expect("resolve partial");
+
+    assert_eq!(resolved, path);
+}
+
+#[test]
+fn resolve_session_rejects_ambiguous_partial_id() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    SessionStore::create(
+        temp_dir.path().join("first.jsonl"),
+        session_header("abcdef-one"),
+    )
+    .expect("create first");
+    SessionStore::create(
+        temp_dir.path().join("second.jsonl"),
+        session_header("abcdef-two"),
+    )
+    .expect("create second");
+
+    let error =
+        resolve_session(temp_dir.path(), "abcdef").expect_err("partial should be ambiguous");
+
+    assert!(matches!(
+        error,
+        SessionError::AmbiguousSessionSelector { selector } if selector == "abcdef"
+    ));
 }
 
 #[test]
@@ -428,6 +511,15 @@ fn session_header(id: &str) -> SessionHeader {
         cwd: "/tmp/pi-project".into(),
         parent_session: None,
     }
+}
+
+fn set_modified(path: &std::path::Path, modified: SystemTime) {
+    let file = File::options()
+        .write(true)
+        .open(path)
+        .expect("open session for timestamp update");
+    file.set_times(FileTimes::new().set_modified(modified))
+        .expect("set modified time");
 }
 
 fn message_entry(id: &str, parent_id: Option<&str>, message: AiMessage) -> MessageEntry {

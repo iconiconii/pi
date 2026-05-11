@@ -223,6 +223,33 @@ fn runtime_event_round_trips() {
     );
 }
 
+#[test]
+fn state_serializes_tui_fields() {
+    let state = RpcSessionState {
+        session_id: "session-rpc".into(),
+        model: fake_model(),
+        thinking_level: ThinkingLevel::Medium,
+        message_count: 1,
+        protocol_version: Some("pi-rpc-v0".into()),
+        session_path: Some("/tmp/session.jsonl".into()),
+        cwd: Some("/tmp/project".into()),
+        provider_id: Some("openai".into()),
+        model_id: Some("gpt-5".into()),
+        tool_names: vec!["bash".into()],
+        active_prompt: Some(false),
+    };
+
+    let value = serde_json::to_value(state).unwrap();
+
+    assert_eq!(value["protocolVersion"], "pi-rpc-v0");
+    assert_eq!(value["sessionPath"], "/tmp/session.jsonl");
+    assert_eq!(value["cwd"], "/tmp/project");
+    assert_eq!(value["providerId"], "openai");
+    assert_eq!(value["modelId"], "gpt-5");
+    assert_eq!(value["toolNames"], json!(["bash"]));
+    assert_eq!(value["activePrompt"], false);
+}
+
 #[tokio::test]
 async fn handler_dispatches_prompt_state_and_abort() {
     let mut handler = RpcHandler::new(RecordingRuntime::default());
@@ -265,12 +292,7 @@ async fn handler_dispatches_prompt_state_and_abort() {
         vec![RpcOutput::Response(RpcResponse::success(
             Some("state-1".into()),
             RpcResponseResult::State {
-                state: RpcSessionState {
-                    session_id: "session-rpc".into(),
-                    model: fake_model(),
-                    thinking_level: ThinkingLevel::Medium,
-                    message_count: 1,
-                }
+                state: Box::new(basic_state(1))
             }
         ))]
     );
@@ -362,6 +384,13 @@ impl RpcRuntime for RecordingRuntime {
             model: fake_model(),
             thinking_level: ThinkingLevel::Medium,
             message_count: self.messages.len(),
+            protocol_version: None,
+            session_path: None,
+            cwd: None,
+            provider_id: None,
+            model_id: None,
+            tool_names: Vec::new(),
+            active_prompt: None,
         })
     }
 
@@ -375,6 +404,22 @@ fn fake_model() -> ModelId {
     ModelId {
         provider: ProviderId("fake".into()),
         id: "fake-model".into(),
+    }
+}
+
+fn basic_state(message_count: usize) -> RpcSessionState {
+    RpcSessionState {
+        session_id: "session-rpc".into(),
+        model: fake_model(),
+        thinking_level: ThinkingLevel::Medium,
+        message_count,
+        protocol_version: None,
+        session_path: None,
+        cwd: None,
+        provider_id: None,
+        model_id: None,
+        tool_names: Vec::new(),
+        active_prompt: None,
     }
 }
 

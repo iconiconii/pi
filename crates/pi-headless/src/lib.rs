@@ -2,19 +2,22 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub mod args;
+pub mod config_check;
 pub mod context;
 pub mod error;
 pub mod io;
 pub mod json_output;
+pub mod model_output;
 pub mod prompt_input;
 pub mod rpc_loop;
 pub mod runtime_factory;
 pub mod session;
+pub mod session_control;
 pub mod system_prompt;
 pub mod text_output;
 pub mod tool_policy;
 
-pub use args::{Cli, MockArg, Mode, ProviderArg, ValidationError};
+pub use args::{Cli, ControlOperation, ExportFormat, MockArg, Mode, ProviderArg, ValidationError};
 pub use error::HeadlessError;
 pub use io::{HeadlessWriter, StdHeadlessWriter};
 pub use runtime_factory::{
@@ -40,6 +43,8 @@ use pi_ai_provider::ProviderClient;
 use pi_ai_types::model::ThinkingLevel;
 use pi_app_config::{AgentPaths, AuthFile, HeadlessSettings, PathEnv, SettingsFile};
 use pi_auth_config::ProcessEnv;
+use pi_model_resolver::ModelResolver;
+use pi_provider_registry::ProviderRegistry;
 use pi_rpc::{RpcActiveAbort, RpcError, RpcPromptResult, RpcRuntime, RpcSessionState};
 use pi_session::SessionStore;
 use prompt_input::{PromptInput, PromptInputOptions};
@@ -47,6 +52,8 @@ use rpc_loop::run_rpc_loop;
 use serde_json::json;
 use system_prompt::{SystemPromptOptions, build_system_prompt};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
+
+const RPC_PROTOCOL_VERSION: &str = "pi-rpc-v0";
 
 pub async fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let cli = match Cli::try_parse_from(args) {
@@ -87,6 +94,10 @@ fn clap_exit_code(code: i32) -> ExitCode {
 
 async fn run(cli: Cli) -> Result<RunStatus, HeadlessError> {
     let mode = cli.effective_mode();
+    if let Some(operation) = cli.control_operation() {
+        return run_control(&cli, operation, mode);
+    }
+
     let config = RunConfig::load(&cli)?;
 
     match mode {
@@ -94,6 +105,135 @@ async fn run(cli: Cli) -> Result<RunStatus, HeadlessError> {
         Mode::Json => run_json(cli, config).await,
         Mode::Rpc => run_rpc(cli, config).await,
     }
+}
+
+fn run_control(
+    cli: &Cli,
+    operation: ControlOperation,
+    mode: Mode,
+) -> Result<RunStatus, HeadlessError> {
+    match operation {
+        ControlOperation::ListModels { search } => run_list_models(search.as_deref(), mode),
+        ControlOperation::ConfigCheck => run_config_check(cli, mode),
+        ControlOperation::ListSessions => run_list_sessions(cli, mode),
+        ControlOperation::ShowSession { selector } => run_show_session(cli, &selector, mode),
+        ControlOperation::ExportSession { selector, format } => {
+            run_export_session(cli, &selector, format, mode)
+        }
+    }
+}
+
+fn run_list_sessions(cli: &Cli, mode: Mode) -> Result<RunStatus, HeadlessError> {
+    let config = RunConfig::load(cli)?;
+    let sessions = session_control::load_session_list(&config.session_dir)?;
+    let mut writer = StdHeadlessWriter;
+
+    match mode {
+        Mode::Text => session_control::write_session_list_text(&mut writer, &sessions)?,
+        Mode::Json => session_control::write_session_list_json(&mut writer, &sessions)?,
+        Mode::Rpc => {
+            return Err(HeadlessError::Io(std_io::Error::new(
+                std_io::ErrorKind::InvalidInput,
+                "control operations cannot run in rpc mode",
+            )));
+        }
+    }
+
+    Ok(RunStatus::Success)
+}
+
+fn run_show_session(cli: &Cli, selector: &str, mode: Mode) -> Result<RunStatus, HeadlessError> {
+    let config = RunConfig::load(cli)?;
+    let details = session_control::load_session_details(&config.session_dir, selector)?;
+    let mut writer = StdHeadlessWriter;
+
+    match mode {
+        Mode::Text => session_control::write_session_show_text(&mut writer, &details)?,
+        Mode::Json => session_control::write_session_show_json(&mut writer, &details)?,
+        Mode::Rpc => {
+            return Err(HeadlessError::Io(std_io::Error::new(
+                std_io::ErrorKind::InvalidInput,
+                "control operations cannot run in rpc mode",
+            )));
+        }
+    }
+
+    Ok(RunStatus::Success)
+}
+
+fn run_export_session(
+    cli: &Cli,
+    selector: &str,
+    format: ExportFormat,
+    mode: Mode,
+) -> Result<RunStatus, HeadlessError> {
+    let config = RunConfig::load(cli)?;
+    let export = session_control::load_session_export(&config.session_dir, selector)?;
+    let mut writer = StdHeadlessWriter;
+
+    match (mode, format) {
+        (Mode::Text, ExportFormat::Text) => {
+            session_control::write_session_export_text(&mut writer, &export)?;
+        }
+        (Mode::Text | Mode::Json, ExportFormat::Json) => {
+            session_control::write_session_export_json(&mut writer, &export)?;
+        }
+        (Mode::Json, ExportFormat::Text) => {
+            session_control::write_session_export_text_json(&mut writer, &export)?;
+        }
+        (Mode::Rpc, _) => {
+            return Err(HeadlessError::Io(std_io::Error::new(
+                std_io::ErrorKind::InvalidInput,
+                "control operations cannot run in rpc mode",
+            )));
+        }
+    }
+
+    Ok(RunStatus::Success)
+}
+
+fn run_config_check(cli: &Cli, mode: Mode) -> Result<RunStatus, HeadlessError> {
+    let cwd = resolve_cwd(cli.cwd.as_ref())?;
+    let path_env = PathEnv::process();
+    let diagnostics =
+        config_check::collect_config_diagnostics(config_check::ConfigDiagnosticsOptions {
+            cwd,
+            path_env: &path_env,
+            auth_env: &ProcessEnv,
+        })?;
+    let mut writer = StdHeadlessWriter;
+
+    match mode {
+        Mode::Text => config_check::write_config_check_text(&mut writer, &diagnostics)?,
+        Mode::Json => config_check::write_config_check_json(&mut writer, &diagnostics)?,
+        Mode::Rpc => {
+            return Err(HeadlessError::Io(std_io::Error::new(
+                std_io::ErrorKind::InvalidInput,
+                "control operations cannot run in rpc mode",
+            )));
+        }
+    }
+
+    Ok(RunStatus::Success)
+}
+
+fn run_list_models(search: Option<&str>, mode: Mode) -> Result<RunStatus, HeadlessError> {
+    let mut writer = StdHeadlessWriter;
+    let resolver = ModelResolver::new(ProviderRegistry::builtin());
+    let models = resolver.list_models();
+
+    match mode {
+        Mode::Text => model_output::write_model_list_text(&mut writer, &models, search)?,
+        Mode::Json => model_output::write_model_list_json(&mut writer, &models, search)?,
+        Mode::Rpc => {
+            return Err(HeadlessError::Io(std_io::Error::new(
+                std_io::ErrorKind::InvalidInput,
+                "control operations cannot run in rpc mode",
+            )));
+        }
+    }
+
+    Ok(RunStatus::Success)
 }
 
 async fn run_text(cli: Cli, config: RunConfig) -> Result<RunStatus, HeadlessError> {
@@ -193,8 +333,13 @@ async fn run_rpc(cli: Cli, config: RunConfig) -> Result<RunStatus, HeadlessError
     let session = select_headless_session(&cli, &config)?;
     let input = BlockingStdin::new();
     let output = BlockingStdout::new();
-    let (session_store, _session_path, _is_ephemeral, session_guard) = session.into_parts();
+    let (session_store, session_path, _is_ephemeral, session_guard) = session.into_parts();
     let _session_guard = session_guard;
+    let tool_names = prepared
+        .tools
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect::<Vec<_>>();
 
     let runtime = runtime_from_selection(
         prepared.selection,
@@ -204,7 +349,12 @@ async fn run_rpc(cli: Cli, config: RunConfig) -> Result<RunStatus, HeadlessError
         Some(prepared.system_prompt),
         &config,
     )?;
-    run_rpc_loop(AgentRpcRuntime::new(runtime), input, output).await?;
+    run_rpc_loop(
+        AgentRpcRuntime::new(runtime, session_path, config.cwd.clone(), tool_names),
+        input,
+        output,
+    )
+    .await?;
 
     Ok(RunStatus::Success)
 }
@@ -554,13 +704,24 @@ impl AsyncWrite for BlockingStdout {
 
 struct AgentRpcRuntime {
     runtime: AgentRuntime<Box<dyn ProviderClient>>,
+    session_path: Option<PathBuf>,
+    cwd: PathBuf,
+    tool_names: Vec<String>,
     active_prompt: bool,
 }
 
 impl AgentRpcRuntime {
-    const fn new(runtime: AgentRuntime<Box<dyn ProviderClient>>) -> Self {
+    fn new(
+        runtime: AgentRuntime<Box<dyn ProviderClient>>,
+        session_path: Option<PathBuf>,
+        cwd: PathBuf,
+        tool_names: Vec<String>,
+    ) -> Self {
         Self {
             runtime,
+            session_path,
+            cwd,
+            tool_names,
             active_prompt: false,
         }
     }
@@ -602,9 +763,10 @@ impl RpcRuntime for AgentRpcRuntime {
         Self: Sync + 'async_trait,
     {
         Box::pin(async move {
+            let model = self.runtime.model().clone();
             Ok(RpcSessionState {
                 session_id: self.runtime.session().header().id.clone(),
-                model: self.runtime.model().clone(),
+                model: model.clone(),
                 thinking_level: self.runtime.thinking_level(),
                 message_count: self
                     .runtime
@@ -612,6 +774,16 @@ impl RpcRuntime for AgentRpcRuntime {
                     .active_messages()
                     .map_err(|error| rpc_error_from_session(&error))?
                     .len(),
+                protocol_version: Some(RPC_PROTOCOL_VERSION.into()),
+                session_path: self
+                    .session_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                cwd: Some(self.cwd.to_string_lossy().into_owned()),
+                provider_id: Some(model.provider.0),
+                model_id: Some(model.id),
+                tool_names: self.tool_names.clone(),
+                active_prompt: Some(self.active_prompt),
             })
         })
     }

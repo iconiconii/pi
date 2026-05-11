@@ -192,7 +192,7 @@ pub enum RpcResponseResult {
         session_id: String,
     },
     State {
-        state: RpcSessionState,
+        state: Box<RpcSessionState>,
     },
     Abort {},
     Shutdown {},
@@ -213,6 +213,36 @@ pub struct RpcSessionState {
     pub thinking_level: ThinkingLevel,
     #[serde(rename = "messageCount")]
     pub message_count: usize,
+    #[serde(
+        rename = "protocolVersion",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub protocol_version: Option<String>,
+    #[serde(
+        rename = "sessionPath",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub session_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cwd: Option<String>,
+    #[serde(
+        rename = "providerId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub provider_id: Option<String>,
+    #[serde(rename = "modelId", skip_serializing_if = "Option::is_none", default)]
+    pub model_id: Option<String>,
+    #[serde(rename = "toolNames", skip_serializing_if = "Vec::is_empty", default)]
+    pub tool_names: Vec<String>,
+    #[serde(
+        rename = "activePrompt",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub active_prompt: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
