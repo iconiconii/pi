@@ -6,8 +6,10 @@ use clap::{Parser, ValueEnum};
 #[command(name = "pi")]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Cli {
-    #[arg(long, value_enum, default_value_t = Mode::Text)]
-    pub mode: Mode,
+    #[arg(long, value_enum)]
+    pub mode: Option<Mode>,
+    #[arg(long)]
+    pub interactive: bool,
     #[arg(long)]
     pub print: bool,
     #[arg(long = "list-models", num_args = 0..=1, value_name = "SEARCH")]
@@ -60,7 +62,37 @@ pub struct Cli {
 impl Cli {
     #[must_use]
     pub const fn effective_mode(&self) -> Mode {
-        if self.print { Mode::Text } else { self.mode }
+        if self.print {
+            Mode::Text
+        } else {
+            self.requested_mode()
+        }
+    }
+
+    #[must_use]
+    pub const fn requested_mode(&self) -> Mode {
+        match self.mode {
+            Some(mode) => mode,
+            None => Mode::Text,
+        }
+    }
+
+    #[must_use]
+    pub fn entry_mode(&self) -> EntryMode {
+        if self.interactive {
+            return EntryMode::Interactive;
+        }
+
+        if self.mode.is_none()
+            && !self.print
+            && self.messages.is_empty()
+            && !self.stdin
+            && self.control_operation().is_none()
+        {
+            return EntryMode::Interactive;
+        }
+
+        EntryMode::Headless
     }
 
     #[must_use]
@@ -121,7 +153,7 @@ impl Cli {
             return Err(ValidationError::ControlOperationPrintConflict);
         }
 
-        if has_control_operation && self.mode == Mode::Rpc {
+        if has_control_operation && self.requested_mode() == Mode::Rpc {
             return Err(ValidationError::ControlOperationRpcConflict);
         }
 
@@ -133,11 +165,11 @@ impl Cli {
             return Err(ValidationError::NoSessionConflict);
         }
 
-        if self.print && self.mode != Mode::Text {
+        if self.print && self.requested_mode() != Mode::Text {
             return Err(ValidationError::PrintModeConflict);
         }
 
-        if self.mode == Mode::Rpc && self.stdin {
+        if self.requested_mode() == Mode::Rpc && self.stdin {
             return Err(ValidationError::RpcStdinConflict);
         }
 
@@ -149,7 +181,22 @@ impl Cli {
             return Err(ValidationError::MockModelConflict);
         }
 
-        if matches!(self.effective_mode(), Mode::Text | Mode::Json)
+        if self.interactive {
+            if !self.messages.is_empty() || self.stdin {
+                return Err(ValidationError::InteractivePromptConflict);
+            }
+
+            if self.print || matches!(self.requested_mode(), Mode::Json | Mode::Rpc) {
+                return Err(ValidationError::InteractiveModeConflict);
+            }
+
+            if has_control_operation {
+                return Err(ValidationError::InteractiveControlConflict);
+            }
+        }
+
+        if self.entry_mode() == EntryMode::Headless
+            && matches!(self.effective_mode(), Mode::Text | Mode::Json)
             && self.messages.is_empty()
             && !self.stdin
             && !has_control_operation
@@ -167,6 +214,12 @@ impl Cli {
             + usize::from(self.show_session.is_some())
             + usize::from(self.export_session.is_some())
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryMode {
+    Headless,
+    Interactive,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -263,4 +316,10 @@ pub enum ValidationError {
     MissingModel,
     #[error("text and json modes require a prompt or --stdin")]
     MissingPrompt,
+    #[error("--interactive cannot be used with prompt text or --stdin")]
+    InteractivePromptConflict,
+    #[error("--interactive cannot be used with --print or non-text modes")]
+    InteractiveModeConflict,
+    #[error("--interactive cannot be used with control operations")]
+    InteractiveControlConflict,
 }

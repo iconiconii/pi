@@ -1,0 +1,25 @@
+[package]
+name = "pi-tui"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pi-agent-runtime = { path = "../pi-agent-runtime" }
+pi-ai-types = { path = "../pi-ai-types" }
+pi-app-config = { path = "../pi-app-config" }
+pi-app-core = { path = "../pi-app-core" }
+pi-auth-config = { path = "../pi-auth-config" }
+crossterm.workspace = true
+ratatui.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

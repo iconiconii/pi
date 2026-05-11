@@ -1,5 +1,7 @@
 use clap::{Parser, error::ErrorKind};
-use pi_headless::{Cli, ControlOperation, ExportFormat, Mode, ProviderArg, ValidationError};
+use pi_headless::{
+    Cli, ControlOperation, EntryMode, ExportFormat, Mode, ProviderArg, ValidationError,
+};
 
 #[test]
 fn parses_text_mode_prompt() {
@@ -14,7 +16,7 @@ fn parses_text_mode_prompt() {
         "hello",
     ]);
 
-    assert_eq!(cli.mode, Mode::Text);
+    assert_eq!(cli.mode, Some(Mode::Text));
     assert_eq!(cli.provider, Some(ProviderArg::OpenAi));
     assert_eq!(cli.model.as_deref(), Some("gpt-5"));
     assert_eq!(cli.messages, vec!["hello"]);
@@ -137,7 +139,7 @@ fn rpc_mode_does_not_require_prompt_text() {
         "gpt-5",
     ]);
 
-    assert_eq!(cli.mode, Mode::Rpc);
+    assert_eq!(cli.mode, Some(Mode::Rpc));
     assert!(cli.messages.is_empty());
 }
 
@@ -347,4 +349,50 @@ fn validation_accepts_text_mode_with_stdin() {
     let cli = Cli::parse_from(["pi", "--mode", "text", "--stdin"]);
 
     assert_eq!(cli.validate(), Ok(()));
+}
+
+#[test]
+fn no_prompt_default_text_mode_enters_interactive() {
+    let cli = Cli::parse_from(["pi"]);
+
+    assert_eq!(cli.entry_mode(), EntryMode::Interactive);
+    assert_eq!(cli.validate(), Ok(()));
+}
+
+#[test]
+fn explicit_interactive_enters_interactive() {
+    let cli = Cli::parse_from(["pi", "--interactive"]);
+
+    assert_eq!(cli.entry_mode(), EntryMode::Interactive);
+    assert_eq!(cli.validate(), Ok(()));
+}
+
+#[test]
+fn interactive_rejects_prompt_text() {
+    let cli = Cli::parse_from(["pi", "--interactive", "hello"]);
+
+    assert_eq!(
+        cli.validate().unwrap_err(),
+        ValidationError::InteractivePromptConflict
+    );
+}
+
+#[test]
+fn interactive_rejects_json_mode() {
+    let cli = Cli::parse_from(["pi", "--interactive", "--mode", "json"]);
+
+    assert_eq!(
+        cli.validate().unwrap_err(),
+        ValidationError::InteractiveModeConflict
+    );
+}
+
+#[test]
+fn interactive_rejects_stdin() {
+    let cli = Cli::parse_from(["pi", "--interactive", "--stdin"]);
+
+    assert_eq!(
+        cli.validate().unwrap_err(),
+        ValidationError::InteractivePromptConflict
+    );
 }

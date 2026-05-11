@@ -17,7 +17,9 @@ pub mod system_prompt;
 pub mod text_output;
 pub mod tool_policy;
 
-pub use args::{Cli, ControlOperation, ExportFormat, MockArg, Mode, ProviderArg, ValidationError};
+pub use args::{
+    Cli, ControlOperation, EntryMode, ExportFormat, MockArg, Mode, ProviderArg, ValidationError,
+};
 pub use error::HeadlessError;
 pub use io::{HeadlessWriter, StdHeadlessWriter};
 pub use runtime_factory::{
@@ -65,7 +67,11 @@ pub async fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
 
-    let requested_mode = cli.mode;
+    run_cli(cli).await
+}
+
+pub async fn run_cli(cli: Cli) -> ExitCode {
+    let requested_mode = cli.requested_mode();
     let mode = cli.effective_mode();
     if let Err(error) = cli.validate() {
         if requested_mode == Mode::Json {

@@ -28,6 +28,39 @@ fn mock_openai_text_prints_assistant_text_to_stdout() {
 }
 
 #[test]
+fn no_args_routes_to_interactive_test_hook() {
+    let output = isolated_command()
+        .env("PI_TUI_TEST_EXIT", "1")
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("Rust TUI test startup"));
+}
+
+#[test]
+fn explicit_interactive_routes_to_interactive_test_hook() {
+    let output = isolated_command()
+        .arg("--interactive")
+        .env("PI_TUI_TEST_EXIT", "1")
+        .output()
+        .expect("pi should run");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("Rust TUI test startup"));
+}
+
+#[test]
 fn mock_openai_text_print_mode_supports_no_session() {
     let output = pi([
         "--mock",
