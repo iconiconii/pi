@@ -79,6 +79,53 @@ fn ctrl_s_and_ctrl_m_open_selectors_in_normal_mode() {
 }
 
 #[test]
+fn login_and_logout_actions_resolve_in_normal_mode() {
+    let keymap = Keymap::default();
+
+    assert_eq!(
+        keymap.resolve_in_mode("ctrl+l", KeymapMode::Normal),
+        Some(TuiAction::OpenLogin)
+    );
+    assert_eq!(
+        keymap.resolve_in_mode("ctrl+o", KeymapMode::Normal),
+        Some(TuiAction::OpenLogout)
+    );
+    assert_eq!(keymap.resolve_in_mode("ctrl+l", KeymapMode::Selector), None);
+    assert_eq!(keymap.resolve_in_mode("ctrl+o", KeymapMode::Selector), None);
+}
+
+#[test]
+fn auth_entry_actions_resolve_without_normal_mode_conflicts() {
+    let keymap = Keymap::default();
+
+    assert_eq!(
+        keymap.resolve_in_mode("enter", KeymapMode::AuthEntry),
+        Some(TuiAction::AuthSubmit)
+    );
+    assert_eq!(
+        keymap.resolve_in_mode("escape", KeymapMode::AuthEntry),
+        Some(TuiAction::AuthCancel)
+    );
+    assert_eq!(
+        keymap.resolve_in_mode("backspace", KeymapMode::AuthEntry),
+        Some(TuiAction::AuthDeleteBackward)
+    );
+
+    assert_eq!(
+        keymap.resolve_in_mode("enter", KeymapMode::Normal),
+        Some(TuiAction::SubmitPrompt)
+    );
+    assert_eq!(
+        keymap.resolve_in_mode("escape", KeymapMode::Normal),
+        Some(TuiAction::AbortPrompt)
+    );
+    assert_eq!(
+        keymap.resolve_in_mode("backspace", KeymapMode::Normal),
+        Some(TuiAction::DeleteBackward)
+    );
+}
+
+#[test]
 fn alt_m_opens_model_selector_in_normal_mode_without_selector_conflict() {
     let keymap = Keymap::default();
 

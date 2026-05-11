@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TuiAction {
+    OpenLogin,
+    OpenLogout,
     OpenSessionSelector,
     OpenModelSelector,
     SubmitPrompt,
@@ -29,12 +31,16 @@ pub enum TuiAction {
     SelectorConfirm,
     SelectorCancel,
     SelectorDeleteBackward,
+    AuthSubmit,
+    AuthCancel,
+    AuthDeleteBackward,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub enum KeymapMode {
     Normal,
     Selector,
+    AuthEntry,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
@@ -136,7 +142,10 @@ impl TuiAction {
             | Self::SelectorConfirm
             | Self::SelectorCancel
             | Self::SelectorDeleteBackward => KeymapMode::Selector,
-            Self::OpenSessionSelector
+            Self::AuthSubmit | Self::AuthCancel | Self::AuthDeleteBackward => KeymapMode::AuthEntry,
+            Self::OpenLogin
+            | Self::OpenLogout
+            | Self::OpenSessionSelector
             | Self::OpenModelSelector
             | Self::SubmitPrompt
             | Self::InsertNewline
@@ -167,11 +176,14 @@ fn default_keys_by_mode() -> BTreeMap<KeymapMode, BTreeMap<TuiAction, Vec<String
     BTreeMap::from([
         (KeymapMode::Normal, default_normal_keys_by_action()),
         (KeymapMode::Selector, default_selector_keys_by_action()),
+        (KeymapMode::AuthEntry, default_auth_entry_keys_by_action()),
     ])
 }
 
 fn default_normal_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
     BTreeMap::from([
+        (TuiAction::OpenLogin, keys(["ctrl+l"])),
+        (TuiAction::OpenLogout, keys(["ctrl+o"])),
         (TuiAction::OpenSessionSelector, keys(["ctrl+s"])),
         (TuiAction::OpenModelSelector, keys(["ctrl+m", "alt+m"])),
         (TuiAction::SubmitPrompt, keys(["enter"])),
@@ -188,6 +200,14 @@ fn default_normal_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
         (TuiAction::ScrollTranscriptPageDown, keys(["pagedown"])),
         (TuiAction::ScrollTranscriptToTop, keys(["ctrl+home"])),
         (TuiAction::ScrollTranscriptToBottom, keys(["ctrl+end"])),
+    ])
+}
+
+fn default_auth_entry_keys_by_action() -> BTreeMap<TuiAction, Vec<String>> {
+    BTreeMap::from([
+        (TuiAction::AuthSubmit, keys(["enter"])),
+        (TuiAction::AuthCancel, keys(["escape"])),
+        (TuiAction::AuthDeleteBackward, keys(["backspace"])),
     ])
 }
 

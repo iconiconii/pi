@@ -16,6 +16,7 @@ use crate::AppCoreError;
 const OPENAI_PROVIDER: &str = "openai";
 const MOCK_OPENAI_TEXT_PROVIDER: &str = "openai-text";
 const OPENAI_SMOKE_MODEL_ENV: &str = "PI_OPENAI_SMOKE_MODEL";
+pub const OPENAI_SETUP_DEFAULT_MODEL: &str = "gpt-5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreProviderArg {
@@ -266,6 +267,22 @@ const fn is_prompt_capable(capabilities: ModelCapabilities) -> bool {
         || capabilities.vision
         || capabilities.thinking.is_some()
         || capabilities.json_output
+}
+
+/// Phase 5D prompt capability mirrors `list_supported_model_rows`.
+///
+/// `ModelCapabilities` does not yet expose an explicit text-generation flag, so
+/// prompt-capable means any built-in model with an interactive generation
+/// capability and excludes embedding-only models.
+#[must_use]
+pub fn is_openai_prompt_capable_model(model: &str) -> bool {
+    let model = model_id(OPENAI_PROVIDER, model);
+    let registry = ProviderRegistry::builtin();
+    let resolver = ModelResolver::new(registry);
+
+    resolver
+        .resolve_model(model)
+        .is_ok_and(|resolved| is_prompt_capable(resolved.capabilities))
 }
 
 fn mock_openai_text_runtime(

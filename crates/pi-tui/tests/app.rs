@@ -5,6 +5,7 @@ use pi_ai_types::{
 };
 use pi_tui::{
     app::{AppCommand, PromptState, SelectorKind, TuiApp},
+    auth_setup::{AuthProviderRow, AuthSetupMode},
     keymap::TuiAction,
     transcript::{Transcript, TranscriptEntry},
 };
@@ -206,6 +207,150 @@ fn open_selector_actions_return_commands_without_opening_empty_overlay() {
         Some(AppCommand::OpenModelSelector)
     );
     assert!(app.selector_overlay().is_none());
+}
+
+#[test]
+fn open_login_action_returns_command_without_opening_overlay() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+
+    assert_eq!(
+        app.apply_action(TuiAction::OpenLogin),
+        Some(AppCommand::OpenLogin)
+    );
+    assert!(app.auth_setup_overlay().is_none());
+    assert!(app.selector_overlay().is_none());
+}
+
+#[test]
+fn open_logout_action_returns_command_without_opening_overlay() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+
+    assert_eq!(
+        app.apply_action(TuiAction::OpenLogout),
+        Some(AppCommand::OpenLogout)
+    );
+    assert!(app.auth_setup_overlay().is_none());
+    assert!(app.selector_overlay().is_none());
+}
+
+#[test]
+fn opening_api_key_entry_uses_auth_overlay_not_prompt_input() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.input_mut().insert("draft prompt");
+
+    app.open_api_key_entry("openai", "OpenAI");
+    app.push_auth_secret_char('s');
+    app.push_auth_secret_char('k');
+
+    assert_eq!(app.input().text(), "draft prompt");
+    assert!(app.selector_overlay().is_none());
+    let overlay = app.auth_setup_overlay().expect("auth overlay should open");
+    assert!(matches!(overlay.mode(), AuthSetupMode::ApiKeyEntry { .. }));
+    assert_eq!(overlay.secret_input().expect("secret input").masked(), "**");
+}
+
+#[test]
+fn auth_cancel_restores_no_overlay_and_leaves_prompt_input_unchanged() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.input_mut().insert("draft prompt");
+    app.open_api_key_entry("openai", "OpenAI");
+    app.push_auth_secret_char('s');
+
+    let command = app.apply_action(TuiAction::AuthCancel);
+
+    assert_eq!(command, Some(AppCommand::CancelAuthSetup));
+    assert!(app.auth_setup_overlay().is_none());
+    assert_eq!(app.input().text(), "draft prompt");
+}
+
+#[test]
+fn submit_api_key_command_emits_secret_and_closes_overlay() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    let sentinel = "sk-phase5d-sentinel-secret";
+    app.input_mut().insert("draft prompt");
+    app.open_api_key_entry("openai", "OpenAI");
+    for character in sentinel.chars() {
+        app.push_auth_secret_char(character);
+    }
+
+    let command = app.apply_action(TuiAction::AuthSubmit);
+
+    assert_eq!(
+        command,
+        Some(AppCommand::SubmitApiKey {
+            provider_id: "openai".to_owned(),
+            api_key: sentinel.to_owned(),
+        })
+    );
+    assert!(app.auth_setup_overlay().is_none());
+    assert_eq!(app.input().text(), "draft prompt");
+}
+
+#[test]
+fn empty_api_key_submit_keeps_overlay_open() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.open_api_key_entry("openai", "OpenAI");
+    app.push_auth_secret_char(' ');
+
+    let command = app.apply_action(TuiAction::AuthSubmit);
+
+    assert!(command.is_none());
+    assert!(app.auth_setup_overlay().is_some());
+}
+
+#[test]
+fn auth_provider_confirm_returns_login_provider_command() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.open_login_selector(vec![AuthProviderRow::new(
+        "openai",
+        "OpenAI",
+        "unconfigured",
+        "3 models",
+    )]);
+
+    let command = app.apply_action(TuiAction::SelectorConfirm);
+
+    assert_eq!(
+        command,
+        Some(AppCommand::ConfirmLoginProvider {
+            provider_id: "openai".to_owned(),
+        })
+    );
+    assert!(app.auth_setup_overlay().is_none());
+}
+
+#[test]
+fn logout_provider_confirm_returns_logout_provider_command() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.open_logout_selector(vec![AuthProviderRow::new(
+        "openai",
+        "OpenAI",
+        "configured",
+        "stored key",
+    )]);
+
+    let command = app.apply_action(TuiAction::SelectorConfirm);
+
+    assert_eq!(
+        command,
+        Some(AppCommand::ConfirmLogoutProvider {
+            provider_id: "openai".to_owned(),
+        })
+    );
+    assert!(app.auth_setup_overlay().is_none());
+}
+
+#[test]
+fn submit_api_key_command_debug_is_redacted() {
+    let command = AppCommand::SubmitApiKey {
+        provider_id: "openai".to_owned(),
+        api_key: "sk-phase5d-sentinel-secret".to_owned(),
+    };
+
+    let debug = format!("{command:?}");
+
+    assert!(!debug.contains("sk-phase5d-sentinel-secret"));
+    assert!(debug.contains("<redacted>"));
 }
 
 #[test]

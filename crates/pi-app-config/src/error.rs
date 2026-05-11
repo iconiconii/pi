@@ -41,6 +41,31 @@ pub enum AppConfigError {
         #[source]
         source: ParseError,
     },
+
+    #[error("failed to serialize config JSON")]
+    SerializeConfigJson(#[source] serde_json::Error),
+
+    #[error("failed to create config directory")]
+    CreateConfigDirectory {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to write config file")]
+    WriteConfigFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to replace config file")]
+    RenameConfigFile {
+        from: PathBuf,
+        to: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 impl fmt::Debug for AppConfigError {
@@ -69,6 +94,26 @@ impl fmt::Debug for AppConfigError {
             Self::InvalidAuthBaseUrl { path, source } => formatter
                 .debug_struct("InvalidAuthBaseUrl")
                 .field("path", path)
+                .field("source", source)
+                .finish(),
+            Self::SerializeConfigJson(source) => formatter
+                .debug_tuple("SerializeConfigJson")
+                .field(source)
+                .finish(),
+            Self::CreateConfigDirectory { path, source } => formatter
+                .debug_struct("CreateConfigDirectory")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+            Self::WriteConfigFile { path, source } => formatter
+                .debug_struct("WriteConfigFile")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+            Self::RenameConfigFile { from, to, source } => formatter
+                .debug_struct("RenameConfigFile")
+                .field("from", from)
+                .field("to", to)
                 .field("source", source)
                 .finish(),
         }

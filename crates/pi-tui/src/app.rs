@@ -8,6 +8,7 @@ use std::{
 use pi_ai_types::{content::AssistantContentPart, runtime::RuntimeEvent};
 
 use crate::{
+    auth_setup::{AuthProviderRow, AuthSetupOverlay, SecretInput},
     input::InputBuffer,
     keymap::TuiAction,
     selector::SelectorState,
@@ -26,15 +27,78 @@ pub enum PromptState {
     Exiting,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum AppCommand {
-    SubmitPrompt { prompt: String },
+    OpenLogin,
+    OpenLogout,
+    SubmitPrompt {
+        prompt: String,
+    },
     AbortPrompt,
     Quit,
     OpenSessionSelector,
     OpenModelSelector,
-    ConfirmSelector { kind: SelectorKind, value: String },
-    CancelSelector { kind: SelectorKind },
+    ConfirmSelector {
+        kind: SelectorKind,
+        value: String,
+    },
+    CancelSelector {
+        kind: SelectorKind,
+    },
+    ConfirmLoginProvider {
+        provider_id: String,
+    },
+    SubmitApiKey {
+        provider_id: String,
+        api_key: String,
+    },
+    ConfirmLogoutProvider {
+        provider_id: String,
+    },
+    CancelAuthSetup,
+}
+
+impl fmt::Debug for AppCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OpenLogin => formatter.write_str("OpenLogin"),
+            Self::OpenLogout => formatter.write_str("OpenLogout"),
+            Self::SubmitPrompt { prompt } => formatter
+                .debug_struct("SubmitPrompt")
+                .field("prompt", prompt)
+                .finish(),
+            Self::AbortPrompt => formatter.write_str("AbortPrompt"),
+            Self::Quit => formatter.write_str("Quit"),
+            Self::OpenSessionSelector => formatter.write_str("OpenSessionSelector"),
+            Self::OpenModelSelector => formatter.write_str("OpenModelSelector"),
+            Self::ConfirmSelector { kind, value } => formatter
+                .debug_struct("ConfirmSelector")
+                .field("kind", kind)
+                .field("value", value)
+                .finish(),
+            Self::CancelSelector { kind } => formatter
+                .debug_struct("CancelSelector")
+                .field("kind", kind)
+                .finish(),
+            Self::ConfirmLoginProvider { provider_id } => formatter
+                .debug_struct("ConfirmLoginProvider")
+                .field("provider_id", provider_id)
+                .finish(),
+            Self::SubmitApiKey {
+                provider_id,
+                api_key: _,
+            } => formatter
+                .debug_struct("SubmitApiKey")
+                .field("provider_id", provider_id)
+                .field("api_key", &"<redacted>")
+                .finish(),
+            Self::ConfirmLogoutProvider { provider_id } => formatter
+                .debug_struct("ConfirmLogoutProvider")
+                .field("provider_id", provider_id)
+                .finish(),
+            Self::CancelAuthSetup => formatter.write_str("CancelAuthSetup"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -119,6 +183,7 @@ pub struct TuiApp {
     provider_id: String,
     model_id: String,
     selector_overlay: Option<SelectorOverlay>,
+    auth_setup_overlay: Option<AuthSetupOverlay>,
 }
 
 impl fmt::Debug for TuiApp {
@@ -133,6 +198,7 @@ impl fmt::Debug for TuiApp {
             .field("provider_id", &self.provider_id)
             .field("model_id", &self.model_id)
             .field("selector_overlay", &self.selector_overlay)
+            .field("auth_setup_overlay", &self.auth_setup_overlay)
             .finish()
     }
 }
@@ -148,6 +214,7 @@ impl Clone for TuiApp {
             provider_id: self.provider_id.clone(),
             model_id: self.model_id.clone(),
             selector_overlay: self.selector_overlay.clone(),
+            auth_setup_overlay: self.auth_setup_overlay.clone(),
         }
     }
 }
@@ -161,6 +228,7 @@ impl PartialEq for TuiApp {
             && self.provider_id == other.provider_id
             && self.model_id == other.model_id
             && self.selector_overlay == other.selector_overlay
+            && self.auth_setup_overlay == other.auth_setup_overlay
     }
 }
 
@@ -178,6 +246,7 @@ impl TuiApp {
             provider_id: provider_id.into(),
             model_id: model_id.into(),
             selector_overlay: None,
+            auth_setup_overlay: None,
         }
     }
 
@@ -230,6 +299,11 @@ impl TuiApp {
         self.selector_overlay.as_ref()
     }
 
+    #[must_use]
+    pub const fn auth_setup_overlay(&self) -> Option<&AuthSetupOverlay> {
+        self.auth_setup_overlay.as_ref()
+    }
+
     pub fn open_session_selector<I>(&mut self, rows: I)
     where
         I: IntoIterator,
@@ -246,7 +320,61 @@ impl TuiApp {
         self.open_selector(SelectorKind::Model, rows);
     }
 
+    pub fn open_login_selector<I>(&mut self, rows: I)
+    where
+        I: IntoIterator,
+        I::Item: Into<AuthProviderRow>,
+    {
+        self.selector_overlay = None;
+        self.auth_setup_overlay = Some(AuthSetupOverlay::ProviderSelector(SelectorState::new(
+            rows.into_iter().map(Into::into).collect(),
+        )));
+    }
+
+    pub fn open_logout_selector<I>(&mut self, rows: I)
+    where
+        I: IntoIterator,
+        I::Item: Into<AuthProviderRow>,
+    {
+        self.selector_overlay = None;
+        self.auth_setup_overlay = Some(AuthSetupOverlay::LogoutSelector(SelectorState::new(
+            rows.into_iter().map(Into::into).collect(),
+        )));
+    }
+
+    pub fn open_api_key_entry(
+        &mut self,
+        provider_id: impl Into<String>,
+        provider_name: impl Into<String>,
+    ) {
+        self.selector_overlay = None;
+        self.auth_setup_overlay = Some(AuthSetupOverlay::ApiKeyEntry {
+            provider_id: provider_id.into(),
+            provider_name: provider_name.into(),
+            secret_input: SecretInput::default(),
+        });
+    }
+
+    pub fn push_auth_secret_char(&mut self, character: char) {
+        if let Some(secret_input) = self
+            .auth_setup_overlay
+            .as_mut()
+            .and_then(AuthSetupOverlay::secret_input_mut)
+        {
+            secret_input.push_char(character);
+        }
+    }
+
     pub fn push_selector_query_char(&mut self, character: char) {
+        if let Some(selector) = self
+            .auth_setup_overlay
+            .as_mut()
+            .and_then(AuthSetupOverlay::selector_state_mut)
+        {
+            selector.push_query_char(character, AuthProviderRow::label);
+            return;
+        }
+
         if let Some(overlay) = &mut self.selector_overlay {
             overlay
                 .state
@@ -255,6 +383,13 @@ impl TuiApp {
     }
 
     pub fn apply_action(&mut self, action: TuiAction) -> Option<AppCommand> {
+        if matches!(
+            action,
+            TuiAction::AuthSubmit | TuiAction::AuthCancel | TuiAction::AuthDeleteBackward
+        ) {
+            return self.apply_auth_entry_action(action);
+        }
+
         if matches!(
             action,
             TuiAction::SelectorMoveUp
@@ -267,10 +402,16 @@ impl TuiApp {
                 | TuiAction::SelectorCancel
                 | TuiAction::SelectorDeleteBackward
         ) {
+            if self.auth_setup_overlay.is_some() {
+                return self.apply_auth_selector_action(action);
+            }
+
             return self.apply_selector_action(action);
         }
 
         match action {
+            TuiAction::OpenLogin => Some(AppCommand::OpenLogin),
+            TuiAction::OpenLogout => Some(AppCommand::OpenLogout),
             TuiAction::OpenSessionSelector => Some(AppCommand::OpenSessionSelector),
             TuiAction::OpenModelSelector => Some(AppCommand::OpenModelSelector),
             TuiAction::SubmitPrompt => self.submit_prompt(),
@@ -336,6 +477,9 @@ impl TuiApp {
             | TuiAction::SelectorConfirm
             | TuiAction::SelectorCancel
             | TuiAction::SelectorDeleteBackward => unreachable!("selector actions return above"),
+            TuiAction::AuthSubmit | TuiAction::AuthCancel | TuiAction::AuthDeleteBackward => {
+                unreachable!("auth entry actions return above")
+            }
         }
     }
 
@@ -385,7 +529,9 @@ impl TuiApp {
                 });
                 None
             }
-            TuiAction::OpenSessionSelector
+            TuiAction::OpenLogin
+            | TuiAction::OpenLogout
+            | TuiAction::OpenSessionSelector
             | TuiAction::OpenModelSelector
             | TuiAction::SubmitPrompt
             | TuiAction::InsertNewline
@@ -400,8 +546,129 @@ impl TuiApp {
             | TuiAction::ScrollTranscriptPageUp
             | TuiAction::ScrollTranscriptPageDown
             | TuiAction::ScrollTranscriptToTop
-            | TuiAction::ScrollTranscriptToBottom => {
+            | TuiAction::ScrollTranscriptToBottom
+            | TuiAction::AuthSubmit
+            | TuiAction::AuthCancel
+            | TuiAction::AuthDeleteBackward => {
                 unreachable!("non-selector actions handled by apply_action")
+            }
+        }
+    }
+
+    fn apply_auth_selector_action(&mut self, action: TuiAction) -> Option<AppCommand> {
+        match action {
+            TuiAction::SelectorMoveUp => {
+                self.with_auth_selector_state(|selector| {
+                    selector.move_up(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorMoveDown => {
+                self.with_auth_selector_state(|selector| {
+                    selector.move_down(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorPageUp => {
+                self.with_auth_selector_state(|selector| {
+                    selector.move_page_up(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorPageDown => {
+                self.with_auth_selector_state(|selector| {
+                    selector.move_page_down(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorHome => {
+                self.with_auth_selector_state(|selector| {
+                    selector.move_home(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorEnd => {
+                self.with_auth_selector_state(|selector| {
+                    selector.move_end(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorConfirm => self.confirm_auth_selector(),
+            TuiAction::SelectorCancel => self.cancel_auth_setup(),
+            TuiAction::SelectorDeleteBackward => {
+                self.with_auth_selector_state(|selector| {
+                    selector.delete_query_backward(AuthProviderRow::label);
+                });
+                None
+            }
+            TuiAction::OpenLogin
+            | TuiAction::OpenLogout
+            | TuiAction::OpenSessionSelector
+            | TuiAction::OpenModelSelector
+            | TuiAction::SubmitPrompt
+            | TuiAction::InsertNewline
+            | TuiAction::AbortPrompt
+            | TuiAction::Quit
+            | TuiAction::ClearInput
+            | TuiAction::DeleteBackward
+            | TuiAction::MoveCursorLeft
+            | TuiAction::MoveCursorRight
+            | TuiAction::MoveCursorStart
+            | TuiAction::MoveCursorEnd
+            | TuiAction::ScrollTranscriptPageUp
+            | TuiAction::ScrollTranscriptPageDown
+            | TuiAction::ScrollTranscriptToTop
+            | TuiAction::ScrollTranscriptToBottom
+            | TuiAction::AuthSubmit
+            | TuiAction::AuthCancel
+            | TuiAction::AuthDeleteBackward => {
+                unreachable!("non-selector actions handled by apply_action")
+            }
+        }
+    }
+
+    fn apply_auth_entry_action(&mut self, action: TuiAction) -> Option<AppCommand> {
+        match action {
+            TuiAction::AuthSubmit => self.submit_auth_entry(),
+            TuiAction::AuthCancel => self.cancel_auth_setup(),
+            TuiAction::AuthDeleteBackward => {
+                if let Some(secret_input) = self
+                    .auth_setup_overlay
+                    .as_mut()
+                    .and_then(AuthSetupOverlay::secret_input_mut)
+                {
+                    secret_input.delete_backward();
+                }
+                None
+            }
+            TuiAction::OpenLogin
+            | TuiAction::OpenLogout
+            | TuiAction::OpenSessionSelector
+            | TuiAction::OpenModelSelector
+            | TuiAction::SubmitPrompt
+            | TuiAction::InsertNewline
+            | TuiAction::AbortPrompt
+            | TuiAction::Quit
+            | TuiAction::ClearInput
+            | TuiAction::DeleteBackward
+            | TuiAction::MoveCursorLeft
+            | TuiAction::MoveCursorRight
+            | TuiAction::MoveCursorStart
+            | TuiAction::MoveCursorEnd
+            | TuiAction::ScrollTranscriptPageUp
+            | TuiAction::ScrollTranscriptPageDown
+            | TuiAction::ScrollTranscriptToTop
+            | TuiAction::ScrollTranscriptToBottom
+            | TuiAction::SelectorMoveUp
+            | TuiAction::SelectorMoveDown
+            | TuiAction::SelectorPageUp
+            | TuiAction::SelectorPageDown
+            | TuiAction::SelectorHome
+            | TuiAction::SelectorEnd
+            | TuiAction::SelectorConfirm
+            | TuiAction::SelectorCancel
+            | TuiAction::SelectorDeleteBackward => {
+                unreachable!("non-auth entry actions handled by apply_action")
             }
         }
     }
@@ -506,6 +773,19 @@ impl TuiApp {
         }
     }
 
+    fn with_auth_selector_state(
+        &mut self,
+        apply: impl FnOnce(&mut SelectorState<AuthProviderRow>),
+    ) {
+        if let Some(selector) = self
+            .auth_setup_overlay
+            .as_mut()
+            .and_then(AuthSetupOverlay::selector_state_mut)
+        {
+            apply(selector);
+        }
+    }
+
     fn confirm_selector(&mut self) -> Option<AppCommand> {
         let command = self.selected_selector_command();
         let _ = self.close_selector();
@@ -515,6 +795,55 @@ impl TuiApp {
     fn cancel_selector(&mut self) -> Option<AppCommand> {
         let overlay = self.selector_overlay.take()?;
         Some(AppCommand::CancelSelector { kind: overlay.kind })
+    }
+
+    fn confirm_auth_selector(&mut self) -> Option<AppCommand> {
+        let overlay = self.auth_setup_overlay.take()?;
+        match overlay {
+            AuthSetupOverlay::ProviderSelector(state) => {
+                let selected_index = state.selected_backing_index()?;
+                let provider_id = state.items().get(selected_index)?.provider_id().to_owned();
+                Some(AppCommand::ConfirmLoginProvider { provider_id })
+            }
+            AuthSetupOverlay::LogoutSelector(state) => {
+                let selected_index = state.selected_backing_index()?;
+                let provider_id = state.items().get(selected_index)?.provider_id().to_owned();
+                Some(AppCommand::ConfirmLogoutProvider { provider_id })
+            }
+            AuthSetupOverlay::ApiKeyEntry { .. } => None,
+        }
+    }
+
+    fn submit_auth_entry(&mut self) -> Option<AppCommand> {
+        let overlay = self.auth_setup_overlay.take()?;
+        match overlay {
+            AuthSetupOverlay::ApiKeyEntry {
+                provider_id,
+                provider_name,
+                secret_input,
+            } => {
+                let api_key = if let Ok(value) = secret_input.validated_value() {
+                    value.to_owned()
+                } else {
+                    self.auth_setup_overlay = Some(AuthSetupOverlay::ApiKeyEntry {
+                        provider_id,
+                        provider_name,
+                        secret_input,
+                    });
+                    return None;
+                };
+                Some(AppCommand::SubmitApiKey {
+                    provider_id,
+                    api_key,
+                })
+            }
+            AuthSetupOverlay::ProviderSelector(_) | AuthSetupOverlay::LogoutSelector(_) => None,
+        }
+    }
+
+    fn cancel_auth_setup(&mut self) -> Option<AppCommand> {
+        self.auth_setup_overlay.take()?;
+        Some(AppCommand::CancelAuthSetup)
     }
 
     fn apply_assistant_content_part(&mut self, part: AssistantContentPart) {

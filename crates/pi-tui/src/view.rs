@@ -9,7 +9,10 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{PromptState, SelectorOverlay, TuiApp};
+use crate::{
+    app::{PromptState, SelectorOverlay, TuiApp},
+    auth_setup::AuthSetupOverlay,
+};
 
 pub fn render_app(frame: &mut Frame<'_>, app: &TuiApp) {
     let area = frame.area();
@@ -48,6 +51,9 @@ pub fn render_app(frame: &mut Frame<'_>, app: &TuiApp) {
     if let Some(selector) = app.selector_overlay() {
         render_selector_overlay(frame, selector);
     }
+    if let Some(auth_setup) = app.auth_setup_overlay() {
+        render_auth_setup_overlay(frame, auth_setup);
+    }
 }
 
 fn status_line(app: &TuiApp) -> Line<'static> {
@@ -76,7 +82,7 @@ fn status_line(app: &TuiApp) -> Line<'static> {
 }
 
 fn footer_line(_app: &TuiApp) -> Line<'static> {
-    Line::from("Enter submit | Esc abort | Ctrl+S sessions | Alt+M models | Ctrl+D quit")
+    Line::from("Enter submit|Esc abort|Ctrl+L login|Ctrl+O logout|Alt+M models|Ctrl+D quit")
         .style(Style::default().fg(Color::DarkGray))
 }
 
@@ -113,6 +119,85 @@ fn render_selector_overlay(frame: &mut Frame<'_>, selector: &SelectorOverlay) {
     let paragraph = Paragraph::new(lines).block(
         Block::default()
             .title(selector.title())
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(paragraph, area);
+}
+
+fn render_auth_setup_overlay(frame: &mut Frame<'_>, overlay: &AuthSetupOverlay) {
+    match overlay {
+        AuthSetupOverlay::ProviderSelector(_) | AuthSetupOverlay::LogoutSelector(_) => {
+            render_auth_provider_selector(frame, overlay);
+        }
+        AuthSetupOverlay::ApiKeyEntry {
+            provider_name,
+            secret_input,
+            ..
+        } => {
+            let area = centered_selector_area(frame.area());
+            let inner_width = area.width.saturating_sub(2);
+            let lines = vec![
+                Line::from(truncate_to_width(
+                    &format!("Provider: {provider_name}"),
+                    inner_width,
+                )),
+                Line::from(truncate_to_width("API key:", inner_width)),
+                Line::from(truncate_to_width(&secret_input.masked(), inner_width)),
+                Line::from(truncate_to_width("Enter save | Esc cancel", inner_width))
+                    .style(Style::default().fg(Color::DarkGray)),
+            ];
+            let paragraph = Paragraph::new(lines).block(
+                Block::default()
+                    .title(overlay.title())
+                    .borders(Borders::ALL),
+            );
+            frame.render_widget(Clear, area);
+            frame.render_widget(paragraph, area);
+        }
+    }
+}
+
+fn render_auth_provider_selector(frame: &mut Frame<'_>, overlay: &AuthSetupOverlay) {
+    let Some(selector) = overlay.selector_state() else {
+        return;
+    };
+    let area = centered_selector_area(frame.area());
+    let inner_width = area.width.saturating_sub(2);
+    let row_height = usize::from(area.height.saturating_sub(4));
+    let mut lines = Vec::with_capacity(row_height.saturating_add(2));
+    let query = format!("Query: {}", selector.query());
+    lines.push(Line::from(truncate_to_width(&query, inner_width)));
+
+    let rows = selector.visible_rows(row_height);
+    if rows.is_empty() {
+        lines.push(Line::from(truncate_to_width("No providers", inner_width)));
+    } else {
+        for row in rows {
+            let prefix = if row.selected { ">" } else { " " };
+            let text = format!("{prefix} {}", row.item.display_line());
+            let style = if row.selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&text, inner_width),
+                style,
+            )));
+        }
+    }
+    lines.push(
+        Line::from(truncate_to_width("Enter confirm | Esc cancel", inner_width))
+            .style(Style::default().fg(Color::DarkGray)),
+    );
+
+    let paragraph = Paragraph::new(lines).block(
+        Block::default()
+            .title(overlay.title())
             .borders(Borders::ALL),
     );
     frame.render_widget(Clear, area);

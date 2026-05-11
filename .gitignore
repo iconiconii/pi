@@ -44,6 +44,7 @@ docs/superpowers/plans/*
 !docs/superpowers/plans/2026-05-11-rust-tui-foundation.md
 !docs/superpowers/plans/2026-05-11-rust-tui-async-runtime-loop.md
 !docs/superpowers/plans/2026-05-11-rust-tui-performance-ux.md
+!docs/superpowers/plans/2026-05-11-rust-tui-auth-provider-setup.md
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
 collect.sh

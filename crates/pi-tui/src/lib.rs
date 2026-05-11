@@ -19,6 +19,7 @@ use terminal::{CrosstermTerminalLifecycle, TerminalGuard};
 use tokio::sync::mpsc;
 
 pub mod app;
+pub mod auth_setup;
 pub mod error;
 pub mod event_loop;
 pub mod input;
@@ -190,7 +191,15 @@ fn handle_key(
     runtime_tx: &mpsc::UnboundedSender<RuntimeTaskMessage>,
     pending_exit: &mut bool,
 ) -> bool {
-    let mode = if session.app().selector_overlay().is_some() {
+    let mode = if session
+        .app()
+        .auth_setup_overlay()
+        .is_some_and(|overlay| overlay.secret_input().is_some())
+    {
+        KeymapMode::AuthEntry
+    } else if session.app().selector_overlay().is_some()
+        || session.app().auth_setup_overlay().is_some()
+    {
         KeymapMode::Selector
     } else {
         KeymapMode::Normal
@@ -207,7 +216,9 @@ fn handle_key(
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            if mode == KeymapMode::Selector {
+            if mode == KeymapMode::AuthEntry {
+                session.app_mut().push_auth_secret_char(character);
+            } else if mode == KeymapMode::Selector {
                 session.app_mut().push_selector_query_char(character);
             } else {
                 session.app_mut().input_mut().insert(&character.to_string());
@@ -259,7 +270,11 @@ fn handle_action(
             false
         }
         TuiAction::SelectorConfirm => {
-            handle_selector_confirm(session);
+            if session.app().auth_setup_overlay().is_some() {
+                let _ = session.app_mut().apply_action(TuiAction::SelectorConfirm);
+            } else {
+                handle_selector_confirm(session);
+            }
             false
         }
         other => {
@@ -292,9 +307,15 @@ fn handle_selector_confirm(session: &mut TuiSession) {
         AppCommand::SubmitPrompt { .. }
         | AppCommand::AbortPrompt
         | AppCommand::Quit
+        | AppCommand::OpenLogin
+        | AppCommand::OpenLogout
         | AppCommand::OpenSessionSelector
         | AppCommand::OpenModelSelector
-        | AppCommand::CancelSelector { .. } => {}
+        | AppCommand::CancelSelector { .. }
+        | AppCommand::ConfirmLoginProvider { .. }
+        | AppCommand::SubmitApiKey { .. }
+        | AppCommand::ConfirmLogoutProvider { .. }
+        | AppCommand::CancelAuthSetup => {}
     }
 }
 

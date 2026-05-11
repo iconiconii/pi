@@ -3,9 +3,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::AppConfigError;
 use crate::paths::{PathEnv, expand_tilde};
+use crate::safe_write::write_json_file;
 
 /// Phase 3 settings used by the headless runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,6 +69,62 @@ impl SettingsFile {
                     .map(|session_dir| expand_tilde(&session_dir, env.home())),
             },
         })
+    }
+
+    /// Updates default provider/model settings while preserving unrelated keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings file cannot be read, parsed, or
+    /// written.
+    pub fn update_defaults(
+        path: impl AsRef<Path>,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), AppConfigError> {
+        let path = path.as_ref();
+        let mut value = match fs::read_to_string(path) {
+            Ok(content) => {
+                serde_json::from_str(&content).map_err(|source| AppConfigError::ParseSettings {
+                    path: path.to_owned(),
+                    source,
+                })?
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Value::Object(Map::new()),
+            Err(source) => {
+                return Err(AppConfigError::ReadSettings {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        };
+
+        let Value::Object(settings) = &mut value else {
+            return Err(parse_settings_object_error(path, value));
+        };
+        update_optional_string(settings, "defaultProvider", provider);
+        update_optional_string(settings, "defaultModel", model);
+        write_json_file(path, &value)
+    }
+}
+
+fn parse_settings_object_error(path: &Path, value: Value) -> AppConfigError {
+    let source = serde_json::from_value::<Map<String, Value>>(value)
+        .expect_err("settings JSON is not an object");
+    AppConfigError::ParseSettings {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn update_optional_string(settings: &mut Map<String, Value>, key: &str, value: Option<&str>) {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => {
+            settings.insert(key.to_owned(), Value::String(value.to_owned()));
+        }
+        None => {
+            settings.remove(key);
+        }
     }
 }
 

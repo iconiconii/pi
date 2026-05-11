@@ -354,7 +354,13 @@ where
                 AppCommand::OpenSessionSelector
                 | AppCommand::OpenModelSelector
                 | AppCommand::ConfirmSelector { .. }
-                | AppCommand::CancelSelector { .. },
+                | AppCommand::CancelSelector { .. }
+                | AppCommand::OpenLogin
+                | AppCommand::OpenLogout
+                | AppCommand::ConfirmLoginProvider { .. }
+                | AppCommand::SubmitApiKey { .. }
+                | AppCommand::ConfirmLogoutProvider { .. }
+                | AppCommand::CancelAuthSetup,
             )
             | None => {}
         }

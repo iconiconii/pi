@@ -1,5 +1,6 @@
 use pi_tui::{
     app::{PromptState, TuiApp},
+    auth_setup::AuthProviderRow,
     keymap::TuiAction,
     view::render_app,
 };
@@ -162,6 +163,51 @@ fn selector_narrow_width_does_not_overflow_or_panic() {
     let screen = render_to_string(&app, 16, 8);
 
     assert!(!screen.is_empty());
+}
+
+#[test]
+fn api_key_entry_masks_secret_in_frame_buffer() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    let sentinel = "sk-phase5d-sentinel-secret";
+    app.open_api_key_entry("openai", "OpenAI");
+    for character in sentinel.chars() {
+        app.push_auth_secret_char(character);
+    }
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("OpenAI API Key"));
+    assert!(screen.contains(&"*".repeat(sentinel.chars().count())));
+    assert!(!screen.contains(sentinel));
+}
+
+#[test]
+fn auth_provider_selector_rows_render() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.open_login_selector(vec![AuthProviderRow::new(
+        "openai",
+        "OpenAI",
+        "unconfigured",
+        "3 prompt models",
+    )]);
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("Login Provider"));
+    assert!(screen.contains("OpenAI"));
+    assert!(screen.contains("unconfigured"));
+    assert!(screen.contains("3 prompt models"));
+}
+
+#[test]
+fn auth_logout_selector_rows_and_empty_state_render() {
+    let mut app = TuiApp::new("openai", "gpt-5");
+    app.open_logout_selector(Vec::<AuthProviderRow>::new());
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("Logout Provider"));
+    assert!(screen.contains("No providers"));
 }
 
 fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {

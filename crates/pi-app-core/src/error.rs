@@ -23,6 +23,14 @@ pub enum AppCoreError {
     InvalidProviderSelection,
     #[error("missing --model for live provider")]
     MissingModel,
+    #[error("unsupported provider setup: {provider}")]
+    UnsupportedProviderSetup { provider: String },
+    #[error("API key cannot be empty")]
+    EmptyApiKey,
+    #[error("default model {provider}/{model} is unavailable")]
+    DefaultModelUnavailable { provider: String, model: String },
+    #[error("model {provider}/{model} is not prompt-capable")]
+    ModelNotPromptCapable { provider: String, model: String },
     #[error("failed to read context file {path}: {source}")]
     ContextFileRead {
         path: PathBuf,
