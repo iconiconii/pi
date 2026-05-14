@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -35,13 +36,51 @@ pub struct PromptRunOptions {
     pub thinking_level: ThinkingLevel,
 }
 
+#[derive(Clone)]
+pub(crate) struct PreparedPromptRunState {
+    options: PromptRunOptions,
+    selection: ProviderSelection,
+    env: BTreeMap<String, String>,
+}
+
 pub struct PreparedPromptRun {
     pub runtime: AgentRuntime<Box<dyn ProviderClient>>,
     pub session_path: Option<PathBuf>,
     pub ephemeral: bool,
     pub tool_names: Vec<String>,
     pub system_prompt: String,
+    rebuild_state: PreparedPromptRunState,
     _session_guard: CoreSessionGuard,
+}
+
+impl PreparedPromptRun {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        AgentRuntime<Box<dyn ProviderClient>>,
+        Option<PathBuf>,
+        bool,
+        CoreSessionGuard,
+        PreparedPromptRunState,
+    ) {
+        let Self {
+            runtime,
+            session_path,
+            ephemeral,
+            tool_names: _,
+            system_prompt: _,
+            rebuild_state,
+            _session_guard: session_guard,
+        } = self;
+
+        (
+            runtime,
+            session_path,
+            ephemeral,
+            session_guard,
+            rebuild_state,
+        )
+    }
 }
 
 /// Builds the reusable runtime/session/tool/system-prompt bundle for a prompt-capable app.
@@ -55,6 +94,33 @@ pub fn prepare_prompt_run(
     options: PromptRunOptions,
     env: &impl EnvProvider,
 ) -> Result<PreparedPromptRun, AppCoreError> {
+    let session = select_session(
+        options.session_selection.clone(),
+        &config.session_dir,
+        &config.cwd,
+    )?;
+    let (session_store, session_path, ephemeral, session_guard) = session.into_parts();
+
+    prepare_prompt_run_from_parts(
+        config,
+        options,
+        env,
+        session_store,
+        session_path,
+        ephemeral,
+        session_guard,
+    )
+}
+
+pub(crate) fn prepare_prompt_run_from_parts(
+    config: &CoreConfig,
+    options: PromptRunOptions,
+    env: &impl EnvProvider,
+    session_store: pi_session::SessionStore,
+    session_path: Option<PathBuf>,
+    ephemeral: bool,
+    session_guard: CoreSessionGuard,
+) -> Result<PreparedPromptRun, AppCoreError> {
     let selection = select_provider_from_env(
         options.provider,
         options.mock,
@@ -62,10 +128,36 @@ pub fn prepare_prompt_run(
         &config.settings,
         env,
     )?;
+    let env_snapshot = snapshot_runtime_env(&selection, env);
+    let rebuild_state = PreparedPromptRunState {
+        options,
+        selection,
+        env: env_snapshot,
+    };
+
+    prepare_prompt_run_from_state(
+        config,
+        rebuild_state,
+        session_store,
+        session_path,
+        ephemeral,
+        session_guard,
+    )
+}
+
+pub(crate) fn prepare_prompt_run_from_state(
+    config: &CoreConfig,
+    rebuild_state: PreparedPromptRunState,
+    session_store: pi_session::SessionStore,
+    session_path: Option<PathBuf>,
+    ephemeral: bool,
+    session_guard: CoreSessionGuard,
+) -> Result<PreparedPromptRun, AppCoreError> {
+    let options = rebuild_state.options.clone();
     let policy = ToolPolicy {
         no_tools: options.no_tools,
         no_builtin_tools: options.no_builtin_tools,
-        allowlist: options.tool_allowlist,
+        allowlist: options.tool_allowlist.clone(),
     };
     let tools = policy.build_tools()?;
     let tool_names = tools
@@ -81,16 +173,14 @@ pub fn prepare_prompt_run(
         append: &options.append_system_prompt,
         context_files: &context_files,
     });
-    let session = select_session(options.session_selection, &config.session_dir, &config.cwd)?;
-    let (session_store, session_path, ephemeral, session_guard) = session.into_parts();
     let runtime = runtime_from_selection(
-        selection,
+        rebuild_state.selection.clone(),
         session_store,
         tools,
         options.thinking_level,
         Some(system_prompt.clone()),
         config,
-        env,
+        &rebuild_state.env,
     )?;
 
     Ok(PreparedPromptRun {
@@ -99,6 +189,7 @@ pub fn prepare_prompt_run(
         ephemeral,
         tool_names,
         system_prompt,
+        rebuild_state,
         _session_guard: session_guard,
     })
 }
@@ -113,7 +204,7 @@ where
     P: ProviderClient,
 {
     let model = runtime.model().clone();
-    let parent_id = runtime.session().last_entry_id().map(str::to_owned);
+    let parent_id = runtime.session().leaf_id().map(str::to_owned);
     runtime
         .session_mut()
         .append(SessionEntry::ModelChange(ModelChangeEntry {
@@ -143,6 +234,23 @@ fn runtime_from_selection(
         thinking_level,
         system_prompt,
     })
+}
+
+fn snapshot_runtime_env(
+    selection: &ProviderSelection,
+    env: &impl EnvProvider,
+) -> BTreeMap<String, String> {
+    let mut snapshot = BTreeMap::new();
+
+    if matches!(selection, ProviderSelection::LiveOpenAi { .. }) {
+        for name in ["OPENAI_API_KEY", "OPENAI_BASE_URL"] {
+            if let Some(value) = env.get(name) {
+                snapshot.insert(name.to_owned(), value);
+            }
+        }
+    }
+
+    snapshot
 }
 
 fn timestamp() -> String {

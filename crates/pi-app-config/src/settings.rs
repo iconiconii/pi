@@ -16,6 +16,15 @@ pub struct HeadlessSettings {
     pub default_model: Option<String>,
     pub default_thinking_level: Option<String>,
     pub session_dir: Option<PathBuf>,
+    pub compaction: CompactionSettingsFile,
+}
+
+/// Narrow compaction settings subset loaded from settings.json.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionSettingsFile {
+    pub enabled: Option<bool>,
+    pub reserve_tokens: Option<u64>,
+    pub keep_recent_tokens: Option<u64>,
 }
 
 /// Loaded settings file containing the headless settings subset.
@@ -67,6 +76,11 @@ impl SettingsFile {
                 session_dir: raw
                     .session_dir
                     .map(|session_dir| expand_tilde(&session_dir, env.home())),
+                compaction: CompactionSettingsFile {
+                    enabled: raw.compaction.enabled,
+                    reserve_tokens: raw.compaction.reserve_tokens,
+                    keep_recent_tokens: raw.compaction.keep_recent_tokens,
+                },
             },
         })
     }
@@ -135,4 +149,14 @@ struct RawSettingsFile {
     default_model: Option<String>,
     default_thinking_level: Option<String>,
     session_dir: Option<String>,
+    #[serde(default)]
+    compaction: RawCompactionSettingsFile,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCompactionSettingsFile {
+    enabled: Option<bool>,
+    reserve_tokens: Option<u64>,
+    keep_recent_tokens: Option<u64>,
 }

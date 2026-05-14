@@ -26,8 +26,10 @@ pub mod input;
 pub mod keymap;
 pub mod runtime_task;
 pub mod selector;
+pub mod slash;
 pub mod terminal;
 pub mod transcript;
+pub mod tree_view;
 pub mod view;
 pub mod viewport;
 
@@ -146,7 +148,9 @@ async fn run_terminal_session(session: &mut TuiSession) -> Result<(), TuiError> 
             Some(message) = runtime_rx.recv() => {
                 let is_terminal = matches!(
                     message,
-                    RuntimeTaskMessage::Finished { .. } | RuntimeTaskMessage::Crashed { .. }
+                    RuntimeTaskMessage::Finished { .. }
+                        | RuntimeTaskMessage::CompactionFinished { .. }
+                        | RuntimeTaskMessage::Crashed { .. }
                 );
                 session.handle_runtime_message(message);
                 if is_terminal && pending_exit {
@@ -198,6 +202,7 @@ fn handle_key(
     {
         KeymapMode::AuthEntry
     } else if session.app().selector_overlay().is_some()
+        || session.app().tree_selector_overlay().is_some()
         || session.app().auth_setup_overlay().is_some()
     {
         KeymapMode::Selector
@@ -247,13 +252,9 @@ fn handle_action_with_env(
 ) -> bool {
     match action {
         TuiAction::SubmitPrompt => {
-            let prompt = session.app().input().text().to_owned();
-            if !prompt.is_empty() {
-                match session.submit_prompt(prompt, runtime_tx.clone()) {
-                    Ok(()) => session.app_mut().input_mut().clear(),
-                    Err(TuiError::BusyPrompt) => {}
-                    Err(error) => session.app_mut().fail_prompt(error.to_string()),
-                }
+            match session.submit_input(runtime_tx.clone(), env) {
+                Ok(()) | Err(TuiError::BusyPrompt) => {}
+                Err(error) => session.app_mut().fail_prompt(error.to_string()),
             }
             false
         }
@@ -357,7 +358,12 @@ fn handle_auth_submit(session: &mut TuiSession, env: &impl EnvProvider) {
 }
 
 fn handle_selector_confirm(session: &mut TuiSession, env: &impl EnvProvider) {
-    let Some(command) = session.app().selected_selector_command() else {
+    let command = if session.app().tree_selector_overlay().is_some() {
+        session.app_mut().apply_action(TuiAction::SelectorConfirm)
+    } else {
+        session.app().selected_selector_command()
+    };
+    let Some(command) = command else {
         return;
     };
 
@@ -376,6 +382,16 @@ fn handle_selector_confirm(session: &mut TuiSession, env: &impl EnvProvider) {
             Ok(()) | Err(TuiError::BusyPrompt) => {}
             Err(error) => session.app_mut().fail_prompt(error.to_string()),
         },
+        AppCommand::SwitchTreeEntry { entry_id } => match session.switch_tree_entry(entry_id) {
+            Ok(()) | Err(TuiError::BusyPrompt) => {}
+            Err(error) => session.app_mut().fail_prompt(error.to_string()),
+        },
+        AppCommand::ForkFromTreeEntry { entry_id } => {
+            match session.fork_tree_entry(entry_id, env) {
+                Ok(()) | Err(TuiError::BusyPrompt) => {}
+                Err(error) => session.app_mut().fail_prompt(error.to_string()),
+            }
+        }
         AppCommand::SubmitPrompt { .. }
         | AppCommand::AbortPrompt
         | AppCommand::Quit
@@ -383,7 +399,13 @@ fn handle_selector_confirm(session: &mut TuiSession, env: &impl EnvProvider) {
         | AppCommand::OpenLogout
         | AppCommand::OpenSessionSelector
         | AppCommand::OpenModelSelector
+        | AppCommand::OpenTree
+        | AppCommand::OpenForkTree
+        | AppCommand::StartNewSession
+        | AppCommand::NameSession { .. }
+        | AppCommand::OpenResumeSelector
         | AppCommand::CancelSelector { .. }
+        | AppCommand::CancelTreeSelector { .. }
         | AppCommand::ConfirmLoginProvider { .. }
         | AppCommand::SubmitApiKey { .. }
         | AppCommand::ConfirmLogoutProvider { .. }
@@ -440,7 +462,7 @@ mod tests {
     use pi_app_config::PathEnv;
     use pi_app_core::{
         CoreConfig, CoreConfigOptions, CoreMockArg, CoreProviderArg, PromptRunOptions,
-        SessionSelection,
+        SessionSelection, SessionTreeMode,
     };
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -688,6 +710,45 @@ mod tests {
                     if message.contains("OpenAI authentication is required before sending a prompt")
             )
         }));
+    }
+
+    #[test]
+    fn tree_selector_key_input_updates_tree_query_not_prompt_input() {
+        let fixture = CoreFixture::new();
+        let mut session = fixture.make_session();
+        let (runtime_tx, _rx) = mpsc::unbounded_channel();
+        let mut pending_exit = false;
+        let keymap = Keymap::default();
+        session.app_mut().open_tree_selector(
+            SessionTreeMode::Switch,
+            [crate::tree_view::TreeSelectorRow::new(
+                "entry-1",
+                "alpha branch",
+                "message  2026-05-12T00:00:00.000Z",
+                0,
+                true,
+            )],
+        );
+
+        let should_exit = handle_key(
+            &mut session,
+            &keymap,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &runtime_tx,
+            &mut pending_exit,
+        );
+
+        assert!(!should_exit);
+        assert_eq!(session.app().input().text(), "");
+        assert_eq!(
+            session
+                .app()
+                .tree_selector_overlay()
+                .expect("tree selector should stay open")
+                .state()
+                .query(),
+            "a"
+        );
     }
 
     struct CoreFixture {

@@ -84,6 +84,11 @@ where
     }
 
     #[must_use]
+    pub fn into_session(self) -> SessionStore {
+        self.session
+    }
+
+    #[must_use]
     pub fn model(&self) -> &ModelId {
         &self.model
     }
@@ -346,7 +351,7 @@ where
     fn append_message(&mut self, message: AiMessage) -> Result<(), RuntimeError> {
         let entry = MessageEntry {
             id: new_entry_id(),
-            parent_id: latest_entry_id(self.session.entries()).map(ToOwned::to_owned),
+            parent_id: self.session.leaf_id().map(ToOwned::to_owned),
             timestamp: entry_timestamp(),
             message,
         };
@@ -482,20 +487,6 @@ fn push_thinking_content(content: &mut Vec<AssistantContentPart>, text: &str) {
         thinking_signature: None,
         redacted: None,
     });
-}
-
-fn latest_entry_id(entries: &[SessionEntry]) -> Option<&str> {
-    entries.iter().rev().find_map(entry_id)
-}
-
-fn entry_id(entry: &SessionEntry) -> Option<&str> {
-    match entry {
-        SessionEntry::Session(_) => None,
-        SessionEntry::Message(entry) => Some(entry.id.as_str()),
-        SessionEntry::ModelChange(entry) => Some(entry.id.as_str()),
-        SessionEntry::ThinkingLevelChange(entry) => Some(entry.id.as_str()),
-        SessionEntry::SessionInfo(entry) => Some(entry.id.as_str()),
-    }
 }
 
 fn zero_usage() -> Usage {

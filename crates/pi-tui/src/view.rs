@@ -10,7 +10,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{PromptState, SelectorOverlay, TuiApp},
+    app::{PromptState, SelectorOverlay, TreeSelectorOverlay, TuiApp},
     auth_setup::AuthSetupOverlay,
 };
 
@@ -51,6 +51,9 @@ pub fn render_app(frame: &mut Frame<'_>, app: &TuiApp) {
     if let Some(selector) = app.selector_overlay() {
         render_selector_overlay(frame, selector);
     }
+    if let Some(selector) = app.tree_selector_overlay() {
+        render_tree_selector_overlay(frame, selector);
+    }
     if let Some(auth_setup) = app.auth_setup_overlay() {
         render_auth_setup_overlay(frame, auth_setup);
     }
@@ -61,13 +64,16 @@ fn status_line(app: &TuiApp) -> Line<'static> {
         PromptState::Idle => "Idle",
         PromptState::Running => "Running",
         PromptState::Aborting => "Aborting",
+        PromptState::Compacting => "Compacting",
+        PromptState::CompactionComplete => "Compacted",
+        PromptState::CompactionError => "Compaction Error",
         PromptState::Error => "Error",
         PromptState::Exiting => "Exiting",
     };
     let color = match app.state() {
-        PromptState::Idle => Color::Green,
-        PromptState::Running | PromptState::Aborting => Color::Yellow,
-        PromptState::Error => Color::Red,
+        PromptState::Idle | PromptState::CompactionComplete => Color::Green,
+        PromptState::Running | PromptState::Aborting | PromptState::Compacting => Color::Yellow,
+        PromptState::Error | PromptState::CompactionError => Color::Red,
         PromptState::Exiting => Color::Blue,
     };
 
@@ -101,6 +107,45 @@ fn render_selector_overlay(frame: &mut Frame<'_>, selector: &SelectorOverlay) {
         for row in rows {
             let prefix = if row.selected { ">" } else { " " };
             let text = format!("{prefix} {}", row.item.label());
+            let style = if row.selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&text, inner_width),
+                style,
+            )));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).block(
+        Block::default()
+            .title(selector.title())
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(paragraph, area);
+}
+
+fn render_tree_selector_overlay(frame: &mut Frame<'_>, selector: &TreeSelectorOverlay) {
+    let area = centered_selector_area(frame.area());
+    let inner_width = area.width.saturating_sub(2);
+    let row_height = usize::from(area.height.saturating_sub(4));
+    let mut lines = Vec::with_capacity(row_height.saturating_add(1));
+    let query = format!("Query: {}", selector.state().query());
+    lines.push(Line::from(truncate_to_width(&query, inner_width)));
+
+    let rows = selector.state().visible_rows(row_height);
+    if rows.is_empty() {
+        lines.push(Line::from(truncate_to_width("No entries", inner_width)));
+    } else {
+        for row in rows {
+            let selected = if row.selected { ">" } else { " " };
+            let text = format!("{selected} {}", row.item.display_line());
             let style = if row.selected {
                 Style::default()
                     .fg(Color::Black)

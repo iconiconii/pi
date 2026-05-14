@@ -3,11 +3,13 @@ use pi_ai_types::{
     stream::StopReason,
     tool::{ToolCall, ToolResult},
 };
+use pi_app_core::SessionTreeMode;
 use pi_tui::{
     app::{AppCommand, PromptState, SelectorKind, TuiApp},
     auth_setup::{AuthProviderRow, AuthSetupMode, AuthSetupOverlay},
     keymap::TuiAction,
     transcript::{Transcript, TranscriptEntry},
+    tree_view::TreeSelectorRow,
 };
 
 #[test]
@@ -127,6 +129,27 @@ fn runtime_error_records_error_state() {
 }
 
 #[test]
+fn compaction_status_transitions_are_distinct_from_prompt_running() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+
+    app.begin_compaction();
+    assert_eq!(app.state(), PromptState::Compacting);
+
+    app.complete_compaction();
+    assert_eq!(app.state(), PromptState::CompactionComplete);
+
+    app.begin_compaction();
+    app.fail_compaction("summary failed");
+    assert_eq!(app.state(), PromptState::CompactionError);
+    assert_eq!(
+        app.transcript().entries().last(),
+        Some(&TranscriptEntry::Error {
+            message: "summary failed".to_owned(),
+        })
+    );
+}
+
+#[test]
 fn abort_action_transitions_running_to_aborting() {
     let mut app = running_app();
 
@@ -207,6 +230,73 @@ fn open_selector_actions_return_commands_without_opening_empty_overlay() {
         Some(AppCommand::OpenModelSelector)
     );
     assert!(app.selector_overlay().is_none());
+}
+
+#[test]
+fn opening_tree_selector_stores_switch_mode() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+
+    app.open_tree_selector(SessionTreeMode::Switch, vec![tree_row("u1", "Prompt")]);
+
+    let overlay = app
+        .tree_selector_overlay()
+        .expect("tree selector should open");
+    assert_eq!(overlay.mode(), SessionTreeMode::Switch);
+    assert_eq!(overlay.state().items()[0].entry_id(), "u1");
+}
+
+#[test]
+fn opening_fork_tree_selector_stores_fork_mode() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+
+    app.open_tree_selector(SessionTreeMode::Fork, vec![tree_row("a1", "Answer")]);
+
+    assert_eq!(
+        app.tree_selector_overlay()
+            .expect("tree selector should open")
+            .mode(),
+        SessionTreeMode::Fork
+    );
+}
+
+#[test]
+fn confirming_tree_selector_returns_switch_or_fork_command() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_tree_selector(SessionTreeMode::Switch, vec![tree_row("u1", "Prompt")]);
+
+    assert_eq!(
+        app.apply_action(TuiAction::SelectorConfirm),
+        Some(AppCommand::SwitchTreeEntry {
+            entry_id: "u1".to_owned(),
+        })
+    );
+    assert!(app.tree_selector_overlay().is_none());
+
+    app.open_tree_selector(SessionTreeMode::Fork, vec![tree_row("a1", "Answer")]);
+    assert_eq!(
+        app.apply_action(TuiAction::SelectorConfirm),
+        Some(AppCommand::ForkFromTreeEntry {
+            entry_id: "a1".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn cancelling_tree_selector_leaves_prompt_input_unchanged() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.input_mut().insert("draft prompt");
+    app.open_tree_selector(SessionTreeMode::Switch, vec![tree_row("u1", "Prompt")]);
+
+    let command = app.apply_action(TuiAction::SelectorCancel);
+
+    assert_eq!(
+        command,
+        Some(AppCommand::CancelTreeSelector {
+            mode: SessionTreeMode::Switch,
+        })
+    );
+    assert_eq!(app.input().text(), "draft prompt");
+    assert!(app.tree_selector_overlay().is_none());
 }
 
 #[test]
@@ -395,4 +485,8 @@ fn running_app() -> TuiApp {
     app.input_mut().insert("hello");
     let _ = app.apply_action(TuiAction::SubmitPrompt);
     app
+}
+
+fn tree_row(entry_id: &str, label: &str) -> TreeSelectorRow {
+    TreeSelectorRow::new(entry_id, label, "message", 0, true)
 }

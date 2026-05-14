@@ -6,6 +6,7 @@ use std::{
 };
 
 use pi_ai_types::{content::AssistantContentPart, runtime::RuntimeEvent};
+use pi_app_core::SessionTreeMode;
 
 use crate::{
     auth_setup::{AuthProviderRow, AuthSetupOverlay, SecretInput},
@@ -13,6 +14,7 @@ use crate::{
     keymap::TuiAction,
     selector::SelectorState,
     transcript::{Transcript, TranscriptEntry},
+    tree_view::TreeSelectorRow,
     viewport::{TranscriptRenderCache, TranscriptViewport},
 };
 
@@ -23,6 +25,9 @@ pub enum PromptState {
     Idle,
     Running,
     Aborting,
+    Compacting,
+    CompactionComplete,
+    CompactionError,
     Error,
     Exiting,
 }
@@ -38,12 +43,28 @@ pub enum AppCommand {
     Quit,
     OpenSessionSelector,
     OpenModelSelector,
+    OpenTree,
+    OpenForkTree,
+    SwitchTreeEntry {
+        entry_id: String,
+    },
+    ForkFromTreeEntry {
+        entry_id: String,
+    },
+    StartNewSession,
+    NameSession {
+        name: String,
+    },
+    OpenResumeSelector,
     ConfirmSelector {
         kind: SelectorKind,
         value: String,
     },
     CancelSelector {
         kind: SelectorKind,
+    },
+    CancelTreeSelector {
+        mode: SessionTreeMode,
     },
     ConfirmLoginProvider {
         provider_id: String,
@@ -71,6 +92,22 @@ impl fmt::Debug for AppCommand {
             Self::Quit => formatter.write_str("Quit"),
             Self::OpenSessionSelector => formatter.write_str("OpenSessionSelector"),
             Self::OpenModelSelector => formatter.write_str("OpenModelSelector"),
+            Self::OpenTree => formatter.write_str("OpenTree"),
+            Self::OpenForkTree => formatter.write_str("OpenForkTree"),
+            Self::SwitchTreeEntry { entry_id } => formatter
+                .debug_struct("SwitchTreeEntry")
+                .field("entry_id", entry_id)
+                .finish(),
+            Self::ForkFromTreeEntry { entry_id } => formatter
+                .debug_struct("ForkFromTreeEntry")
+                .field("entry_id", entry_id)
+                .finish(),
+            Self::StartNewSession => formatter.write_str("StartNewSession"),
+            Self::NameSession { name } => formatter
+                .debug_struct("NameSession")
+                .field("name", name)
+                .finish(),
+            Self::OpenResumeSelector => formatter.write_str("OpenResumeSelector"),
             Self::ConfirmSelector { kind, value } => formatter
                 .debug_struct("ConfirmSelector")
                 .field("kind", kind)
@@ -79,6 +116,10 @@ impl fmt::Debug for AppCommand {
             Self::CancelSelector { kind } => formatter
                 .debug_struct("CancelSelector")
                 .field("kind", kind)
+                .finish(),
+            Self::CancelTreeSelector { mode } => formatter
+                .debug_struct("CancelTreeSelector")
+                .field("mode", mode)
                 .finish(),
             Self::ConfirmLoginProvider { provider_id } => formatter
                 .debug_struct("ConfirmLoginProvider")
@@ -154,6 +195,32 @@ pub struct SelectorOverlay {
     state: SelectorState<SelectorItem>,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TreeSelectorOverlay {
+    mode: SessionTreeMode,
+    state: SelectorState<TreeSelectorRow>,
+}
+
+impl TreeSelectorOverlay {
+    #[must_use]
+    pub const fn mode(&self) -> SessionTreeMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        match self.mode {
+            SessionTreeMode::Switch => "Session Tree",
+            SessionTreeMode::Fork => "Fork From Tree",
+        }
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &SelectorState<TreeSelectorRow> {
+        &self.state
+    }
+}
+
 impl SelectorOverlay {
     #[must_use]
     pub const fn kind(&self) -> SelectorKind {
@@ -183,6 +250,7 @@ pub struct TuiApp {
     provider_id: String,
     model_id: String,
     selector_overlay: Option<SelectorOverlay>,
+    tree_selector_overlay: Option<TreeSelectorOverlay>,
     auth_setup_overlay: Option<AuthSetupOverlay>,
 }
 
@@ -198,6 +266,7 @@ impl fmt::Debug for TuiApp {
             .field("provider_id", &self.provider_id)
             .field("model_id", &self.model_id)
             .field("selector_overlay", &self.selector_overlay)
+            .field("tree_selector_overlay", &self.tree_selector_overlay)
             .field("auth_setup_overlay", &self.auth_setup_overlay)
             .finish()
     }
@@ -214,6 +283,7 @@ impl Clone for TuiApp {
             provider_id: self.provider_id.clone(),
             model_id: self.model_id.clone(),
             selector_overlay: self.selector_overlay.clone(),
+            tree_selector_overlay: self.tree_selector_overlay.clone(),
             auth_setup_overlay: self.auth_setup_overlay.clone(),
         }
     }
@@ -228,6 +298,7 @@ impl PartialEq for TuiApp {
             && self.provider_id == other.provider_id
             && self.model_id == other.model_id
             && self.selector_overlay == other.selector_overlay
+            && self.tree_selector_overlay == other.tree_selector_overlay
             && self.auth_setup_overlay == other.auth_setup_overlay
     }
 }
@@ -246,6 +317,7 @@ impl TuiApp {
             provider_id: provider_id.into(),
             model_id: model_id.into(),
             selector_overlay: None,
+            tree_selector_overlay: None,
             auth_setup_overlay: None,
         }
     }
@@ -300,6 +372,11 @@ impl TuiApp {
     }
 
     #[must_use]
+    pub const fn tree_selector_overlay(&self) -> Option<&TreeSelectorOverlay> {
+        self.tree_selector_overlay.as_ref()
+    }
+
+    #[must_use]
     pub const fn auth_setup_overlay(&self) -> Option<&AuthSetupOverlay> {
         self.auth_setup_overlay.as_ref()
     }
@@ -318,6 +395,19 @@ impl TuiApp {
         I::Item: Into<SelectorItem>,
     {
         self.open_selector(SelectorKind::Model, rows);
+    }
+
+    pub fn open_tree_selector<I>(&mut self, mode: SessionTreeMode, rows: I)
+    where
+        I: IntoIterator,
+        I::Item: Into<TreeSelectorRow>,
+    {
+        self.selector_overlay = None;
+        self.auth_setup_overlay = None;
+        self.tree_selector_overlay = Some(TreeSelectorOverlay {
+            mode,
+            state: SelectorState::new(rows.into_iter().map(Into::into).collect()),
+        });
     }
 
     pub fn open_login_selector<I>(&mut self, rows: I)
@@ -379,6 +469,13 @@ impl TuiApp {
             overlay
                 .state
                 .push_query_char(character, SelectorItem::label);
+            return;
+        }
+
+        if let Some(overlay) = &mut self.tree_selector_overlay {
+            overlay
+                .state
+                .push_query_char(character, TreeSelectorRow::label);
         }
     }
 
@@ -416,6 +513,10 @@ impl TuiApp {
         ) {
             if self.auth_setup_overlay.is_some() {
                 return self.apply_auth_selector_action(action);
+            }
+
+            if self.tree_selector_overlay.is_some() {
+                return self.apply_tree_selector_action(action);
             }
 
             return self.apply_selector_action(action);
@@ -639,6 +740,78 @@ impl TuiApp {
         }
     }
 
+    fn apply_tree_selector_action(&mut self, action: TuiAction) -> Option<AppCommand> {
+        match action {
+            TuiAction::SelectorMoveUp => {
+                self.with_tree_selector_state(|selector| {
+                    selector.move_up(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorMoveDown => {
+                self.with_tree_selector_state(|selector| {
+                    selector.move_down(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorPageUp => {
+                self.with_tree_selector_state(|selector| {
+                    selector.move_page_up(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorPageDown => {
+                self.with_tree_selector_state(|selector| {
+                    selector.move_page_down(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorHome => {
+                self.with_tree_selector_state(|selector| {
+                    selector.move_home(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorEnd => {
+                self.with_tree_selector_state(|selector| {
+                    selector.move_end(SELECTOR_ACTION_VISIBLE_HEIGHT);
+                });
+                None
+            }
+            TuiAction::SelectorConfirm => self.confirm_tree_selector(),
+            TuiAction::SelectorCancel => self.cancel_tree_selector(),
+            TuiAction::SelectorDeleteBackward => {
+                self.with_tree_selector_state(|selector| {
+                    selector.delete_query_backward(TreeSelectorRow::label);
+                });
+                None
+            }
+            TuiAction::OpenLogin
+            | TuiAction::OpenLogout
+            | TuiAction::OpenSessionSelector
+            | TuiAction::OpenModelSelector
+            | TuiAction::SubmitPrompt
+            | TuiAction::InsertNewline
+            | TuiAction::AbortPrompt
+            | TuiAction::Quit
+            | TuiAction::ClearInput
+            | TuiAction::DeleteBackward
+            | TuiAction::MoveCursorLeft
+            | TuiAction::MoveCursorRight
+            | TuiAction::MoveCursorStart
+            | TuiAction::MoveCursorEnd
+            | TuiAction::ScrollTranscriptPageUp
+            | TuiAction::ScrollTranscriptPageDown
+            | TuiAction::ScrollTranscriptToTop
+            | TuiAction::ScrollTranscriptToBottom
+            | TuiAction::AuthSubmit
+            | TuiAction::AuthCancel
+            | TuiAction::AuthDeleteBackward => {
+                unreachable!("non-selector actions handled by apply_action")
+            }
+        }
+    }
+
     fn apply_auth_entry_action(&mut self, action: TuiAction) -> Option<AppCommand> {
         match action {
             TuiAction::AuthSubmit => self.submit_auth_entry(),
@@ -717,6 +890,21 @@ impl TuiApp {
         self.state = PromptState::Idle;
     }
 
+    pub fn begin_compaction(&mut self) {
+        self.state = PromptState::Compacting;
+    }
+
+    pub fn complete_compaction(&mut self) {
+        self.state = PromptState::CompactionComplete;
+    }
+
+    pub fn fail_compaction(&mut self, message: impl Into<String>) {
+        self.transcript.push(TranscriptEntry::Error {
+            message: message.into(),
+        });
+        self.state = PromptState::CompactionError;
+    }
+
     pub fn fail_prompt(&mut self, message: impl Into<String>) {
         self.transcript.push(TranscriptEntry::Error {
             message: message.into(),
@@ -725,8 +913,13 @@ impl TuiApp {
     }
 
     fn submit_prompt(&mut self) -> Option<AppCommand> {
-        if !matches!(self.state, PromptState::Idle | PromptState::Error)
-            || self.input.text().is_empty()
+        if !matches!(
+            self.state,
+            PromptState::Idle
+                | PromptState::Error
+                | PromptState::CompactionComplete
+                | PromptState::CompactionError
+        ) || self.input.text().is_empty()
         {
             return None;
         }
@@ -757,6 +950,12 @@ impl TuiApp {
         self.selector_overlay.take().map(|overlay| overlay.kind)
     }
 
+    pub fn close_tree_selector(&mut self) -> Option<SessionTreeMode> {
+        self.tree_selector_overlay
+            .take()
+            .map(|overlay| overlay.mode)
+    }
+
     pub fn set_model(&mut self, provider_id: impl Into<String>, model_id: impl Into<String>) {
         self.provider_id = provider_id.into();
         self.model_id = model_id.into();
@@ -773,6 +972,7 @@ impl TuiApp {
         I: IntoIterator,
         I::Item: Into<SelectorItem>,
     {
+        self.tree_selector_overlay = None;
         self.selector_overlay = Some(SelectorOverlay {
             kind,
             state: SelectorState::new(rows.into_iter().map(Into::into).collect()),
@@ -798,6 +998,15 @@ impl TuiApp {
         }
     }
 
+    fn with_tree_selector_state(
+        &mut self,
+        apply: impl FnOnce(&mut SelectorState<TreeSelectorRow>),
+    ) {
+        if let Some(overlay) = &mut self.tree_selector_overlay {
+            apply(&mut overlay.state);
+        }
+    }
+
     fn confirm_selector(&mut self) -> Option<AppCommand> {
         let command = self.selected_selector_command();
         let _ = self.close_selector();
@@ -807,6 +1016,29 @@ impl TuiApp {
     fn cancel_selector(&mut self) -> Option<AppCommand> {
         let overlay = self.selector_overlay.take()?;
         Some(AppCommand::CancelSelector { kind: overlay.kind })
+    }
+
+    fn confirm_tree_selector(&mut self) -> Option<AppCommand> {
+        let overlay = self.tree_selector_overlay.as_ref()?;
+        let selected_index = overlay.state.selected_backing_index()?;
+        let entry_id = overlay
+            .state
+            .items()
+            .get(selected_index)?
+            .entry_id()
+            .to_owned();
+        let mode = overlay.mode;
+        self.tree_selector_overlay = None;
+
+        match mode {
+            SessionTreeMode::Switch => Some(AppCommand::SwitchTreeEntry { entry_id }),
+            SessionTreeMode::Fork => Some(AppCommand::ForkFromTreeEntry { entry_id }),
+        }
+    }
+
+    fn cancel_tree_selector(&mut self) -> Option<AppCommand> {
+        let overlay = self.tree_selector_overlay.take()?;
+        Some(AppCommand::CancelTreeSelector { mode: overlay.mode })
     }
 
     fn confirm_auth_selector(&mut self) -> Option<AppCommand> {

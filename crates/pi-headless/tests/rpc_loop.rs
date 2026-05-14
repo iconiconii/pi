@@ -14,8 +14,8 @@ use pi_ai_types::{
 };
 use pi_headless::rpc_loop::run_rpc_loop;
 use pi_rpc::{
-    RpcActiveAbort, RpcError, RpcOutput, RpcPromptResult, RpcResponse, RpcResponseResult,
-    RpcRuntime, RpcSessionState,
+    RpcActiveAbort, RpcCompactedResult, RpcError, RpcOutput, RpcPromptResult, RpcResponse,
+    RpcResponseResult, RpcRuntime, RpcSessionState, RpcTreeRow, RpcTreeRowKind,
 };
 
 #[tokio::test]
@@ -75,6 +75,58 @@ async fn handles_get_state() {
                 state: Box::new(rpc_state(1))
             },
         )))
+    );
+}
+
+#[tokio::test]
+async fn handles_get_tree() {
+    let outputs = run_loop(r#"{"type":"get_tree","id":"tree-1"}"#.to_owned() + "\n").await;
+
+    assert_eq!(
+        outputs,
+        vec![
+            RpcOutput::Ready {
+                protocol: "pi-rpc-v0".into()
+            },
+            RpcOutput::Response(RpcResponse::success(
+                Some("tree-1".into()),
+                RpcResponseResult::Tree {
+                    rows: vec![sample_tree_row(true)]
+                },
+            )),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn handles_switch_leaf_then_compact() {
+    let outputs = run_loop(
+        r#"{"type":"switch_leaf","id":"switch-1","entryId":"leaf-2"}"#.to_owned()
+            + "\n"
+            + r#"{"type":"compact","id":"compact-1","instructions":"keep latest"}"#
+            + "\n",
+    )
+    .await;
+
+    assert_eq!(
+        outputs,
+        vec![
+            RpcOutput::Ready {
+                protocol: "pi-rpc-v0".into()
+            },
+            RpcOutput::Response(RpcResponse::success(
+                Some("switch-1".into()),
+                RpcResponseResult::SwitchLeaf {},
+            )),
+            RpcOutput::Response(RpcResponse::success(
+                Some("compact-1".into()),
+                RpcResponseResult::Compacted {
+                    entry_id: "cmp-1".into(),
+                    first_kept_entry_id: "leaf-2".into(),
+                    tokens_before: 2048,
+                },
+            )),
+        ]
     );
 }
 
@@ -286,6 +338,41 @@ async fn returns_busy_for_concurrent_prompt_request() {
 }
 
 #[tokio::test]
+async fn returns_busy_for_switch_leaf_and_compact_during_active_prompt() {
+    let outputs = tokio::time::timeout(
+        Duration::from_secs(1),
+        run_loop_with_runtime(
+            SlowAbortRuntime::default(),
+            r#"{"type":"prompt","id":"prompt-1","message":"slow"}"#.to_owned()
+                + "\n"
+                + r#"{"type":"switch_leaf","id":"switch-1","entryId":"leaf-2"}"#
+                + "\n"
+                + r#"{"type":"compact","id":"compact-1"}"#
+                + "\n"
+                + r#"{"type":"abort","id":"abort-1"}"#
+                + "\n",
+        ),
+    )
+    .await
+    .expect("busy responses and abort should not deadlock");
+
+    assert!(outputs.iter().any(|output| {
+        output
+            == &RpcOutput::Response(RpcResponse::error(
+                Some("switch-1".into()),
+                RpcError::coded("prompt already in progress", "busy"),
+            ))
+    }));
+    assert!(outputs.iter().any(|output| {
+        output
+            == &RpcOutput::Response(RpcResponse::error(
+                Some("compact-1".into()),
+                RpcError::coded("prompt already in progress", "busy"),
+            ))
+    }));
+}
+
+#[tokio::test]
 async fn exits_on_shutdown() {
     let outputs = run_loop(
         r#"{"type":"shutdown","id":"shutdown-1"}"#.to_owned()
@@ -369,6 +456,7 @@ struct RecordingRuntime {
     messages: Vec<String>,
     aborted: bool,
     fail_prompt: bool,
+    active_leaf: Option<String>,
 }
 
 impl RpcRuntime for RecordingRuntime {
@@ -376,7 +464,7 @@ impl RpcRuntime for RecordingRuntime {
         &'life0 mut self,
         message: String,
         mut sink: F,
-    ) -> Pin<Box<dyn Future<Output = Result<RpcPromptResult, RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<RpcPromptResult, RpcError>> + 'async_trait>>
     where
         F: FnMut(RuntimeEvent) -> Result<(), RpcError> + Send + 'async_trait,
         'life0: 'async_trait,
@@ -399,7 +487,7 @@ impl RpcRuntime for RecordingRuntime {
 
     fn state<'life0, 'async_trait>(
         &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<RpcSessionState, RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<RpcSessionState, RpcError>> + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: Sync + 'async_trait,
@@ -409,7 +497,7 @@ impl RpcRuntime for RecordingRuntime {
 
     fn abort<'life0, 'async_trait>(
         &'life0 mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
@@ -417,6 +505,48 @@ impl RpcRuntime for RecordingRuntime {
         Box::pin(async move {
             self.aborted = true;
             Ok(())
+        })
+    }
+
+    fn tree<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RpcTreeRow>, RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        let on_active_path = self.active_leaf.is_none();
+        Box::pin(async move { Ok(vec![sample_tree_row(on_active_path)]) })
+    }
+
+    fn switch_leaf<'life0, 'async_trait>(
+        &'life0 mut self,
+        entry_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.active_leaf = Some(entry_id);
+            Ok(())
+        })
+    }
+
+    fn compact<'life0, 'async_trait>(
+        &'life0 mut self,
+        _instructions: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<RpcCompactedResult, RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(RpcCompactedResult {
+                entry_id: "cmp-1".into(),
+                first_kept_entry_id: self.active_leaf.clone().unwrap_or_else(|| "root".into()),
+                tokens_before: 2048,
+            })
         })
     }
 }
@@ -431,7 +561,7 @@ impl RpcRuntime for SlowAbortRuntime {
         &'life0 mut self,
         message: String,
         mut sink: F,
-    ) -> Pin<Box<dyn Future<Output = Result<RpcPromptResult, RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<RpcPromptResult, RpcError>> + 'async_trait>>
     where
         F: FnMut(RuntimeEvent) -> Result<(), RpcError> + Send + 'async_trait,
         'life0: 'async_trait,
@@ -453,7 +583,7 @@ impl RpcRuntime for SlowAbortRuntime {
 
     fn state<'life0, 'async_trait>(
         &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<RpcSessionState, RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<RpcSessionState, RpcError>> + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: Sync + 'async_trait,
@@ -463,7 +593,7 @@ impl RpcRuntime for SlowAbortRuntime {
 
     fn abort<'life0, 'async_trait>(
         &'life0 mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
@@ -471,6 +601,53 @@ impl RpcRuntime for SlowAbortRuntime {
         Box::pin(async move {
             self.aborted.store(true, Ordering::SeqCst);
             Ok(())
+        })
+    }
+
+    fn tree<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RpcTreeRow>, RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        Box::pin(async move {
+            Err(RpcError::coded(
+                "command get_tree is not supported by this runtime",
+                "not_supported",
+            ))
+        })
+    }
+
+    fn switch_leaf<'life0, 'async_trait>(
+        &'life0 mut self,
+        _entry_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Err(RpcError::coded(
+                "command switch_leaf is not supported by this runtime",
+                "not_supported",
+            ))
+        })
+    }
+
+    fn compact<'life0, 'async_trait>(
+        &'life0 mut self,
+        _instructions: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<RpcCompactedResult, RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Err(RpcError::coded(
+                "command compact is not supported by this runtime",
+                "not_supported",
+            ))
         })
     }
 
@@ -502,5 +679,17 @@ fn rpc_state(message_count: usize) -> RpcSessionState {
         model_id: None,
         tool_names: Vec::new(),
         active_prompt: None,
+    }
+}
+
+fn sample_tree_row(on_active_path: bool) -> RpcTreeRow {
+    RpcTreeRow {
+        entry_id: "root".into(),
+        parent_id: None,
+        depth: 0,
+        kind: RpcTreeRowKind::Message,
+        label: Some("Root".into()),
+        timestamp: "2026-05-12T00:00:00.000Z".into(),
+        on_active_path,
     }
 }

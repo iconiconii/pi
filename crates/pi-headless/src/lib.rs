@@ -47,8 +47,9 @@ use pi_app_config::{AgentPaths, AuthFile, HeadlessSettings, PathEnv, SettingsFil
 use pi_auth_config::ProcessEnv;
 use pi_model_resolver::ModelResolver;
 use pi_provider_registry::ProviderRegistry;
+use pi_rpc::types::{RpcCompactedResult, RpcTreeRow, RpcTreeRowKind};
 use pi_rpc::{RpcActiveAbort, RpcError, RpcPromptResult, RpcRuntime, RpcSessionState};
-use pi_session::SessionStore;
+use pi_session::{SessionStore, SessionTreeEntryType};
 use prompt_input::{PromptInput, PromptInputOptions};
 use rpc_loop::run_rpc_loop;
 use serde_json::json;
@@ -738,7 +739,7 @@ impl RpcRuntime for AgentRpcRuntime {
         &'life0 mut self,
         message: String,
         mut sink: F,
-    ) -> Pin<Box<dyn Future<Output = Result<RpcPromptResult, RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<RpcPromptResult, RpcError>> + 'async_trait>>
     where
         F: FnMut(RuntimeEvent) -> Result<(), RpcError> + Send + 'async_trait,
         'life0: 'async_trait,
@@ -763,7 +764,7 @@ impl RpcRuntime for AgentRpcRuntime {
 
     fn state<'life0, 'async_trait>(
         &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<RpcSessionState, RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<RpcSessionState, RpcError>> + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: Sync + 'async_trait,
@@ -796,7 +797,7 @@ impl RpcRuntime for AgentRpcRuntime {
 
     fn abort<'life0, 'async_trait>(
         &'life0 mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + Send + 'async_trait>>
+    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
@@ -812,6 +813,107 @@ impl RpcRuntime for AgentRpcRuntime {
     fn active_abort(&self) -> Option<RpcActiveAbort> {
         let abort_handle = self.runtime.abort_handle();
         Some(RpcActiveAbort::new(move || abort_handle.abort()))
+    }
+
+    fn tree<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RpcTreeRow>, RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        Box::pin(async move {
+            let tree = self
+                .runtime
+                .session()
+                .session_tree()
+                .map_err(|error| rpc_error_from_session(&error))?;
+            Ok(flatten_rpc_tree(tree))
+        })
+    }
+
+    fn switch_leaf<'life0, 'async_trait>(
+        &'life0 mut self,
+        entry_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.runtime
+                .session_mut()
+                .switch_leaf(&entry_id)
+                .map_err(|error| rpc_error_from_session(&error))?;
+            Ok(())
+        })
+    }
+
+    fn compact<'life0, 'async_trait>(
+        &'life0 mut self,
+        _instructions: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<RpcCompactedResult, RpcError>> + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Err(RpcError::coded(
+                "compact is not supported by the headless runtime yet",
+                "not_supported",
+            ))
+        })
+    }
+}
+
+fn flatten_rpc_tree(tree: pi_session::SessionTree) -> Vec<RpcTreeRow> {
+    let nodes = tree
+        .nodes
+        .into_iter()
+        .map(|node| (node.entry_id.clone(), node))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut rows = Vec::with_capacity(nodes.len());
+    let mut stack = tree
+        .roots
+        .into_iter()
+        .rev()
+        .map(|entry_id| (entry_id, 0usize))
+        .collect::<Vec<_>>();
+
+    while let Some((entry_id, depth)) = stack.pop() {
+        let Some(node) = nodes.get(&entry_id) else {
+            continue;
+        };
+
+        rows.push(RpcTreeRow {
+            entry_id: node.entry_id.clone(),
+            parent_id: node.parent_id.clone(),
+            depth,
+            kind: rpc_tree_row_kind(node.entry_type),
+            label: node.label.clone(),
+            timestamp: node.timestamp.clone(),
+            on_active_path: node.on_active_path,
+        });
+
+        for child_id in node.children.iter().rev() {
+            stack.push((child_id.clone(), depth + 1));
+        }
+    }
+
+    rows
+}
+
+const fn rpc_tree_row_kind(kind: SessionTreeEntryType) -> RpcTreeRowKind {
+    match kind {
+        SessionTreeEntryType::Message => RpcTreeRowKind::Message,
+        SessionTreeEntryType::Compaction => RpcTreeRowKind::Compaction,
+        SessionTreeEntryType::BranchSummary => RpcTreeRowKind::BranchSummary,
+        SessionTreeEntryType::Label => RpcTreeRowKind::Label,
+        SessionTreeEntryType::ModelChange => RpcTreeRowKind::ModelChange,
+        SessionTreeEntryType::ThinkingLevelChange => RpcTreeRowKind::ThinkingLevelChange,
+        SessionTreeEntryType::SessionInfo => RpcTreeRowKind::SessionInfo,
+        SessionTreeEntryType::Custom => RpcTreeRowKind::Custom,
+        SessionTreeEntryType::CustomMessage => RpcTreeRowKind::CustomMessage,
     }
 }
 

@@ -248,8 +248,13 @@ fn latest_session_name(entries: &[SessionEntry]) -> Option<String> {
         SessionEntry::SessionInfo(SessionInfoEntry { name, .. }) => name.clone(),
         SessionEntry::Session(_)
         | SessionEntry::Message(_)
+        | SessionEntry::Compaction(_)
+        | SessionEntry::BranchSummary(_)
+        | SessionEntry::Label(_)
         | SessionEntry::ModelChange(_)
-        | SessionEntry::ThinkingLevelChange(_) => None,
+        | SessionEntry::ThinkingLevelChange(_)
+        | SessionEntry::Custom(_)
+        | SessionEntry::CustomMessage(_) => None,
     })
 }
 

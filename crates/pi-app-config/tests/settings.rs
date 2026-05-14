@@ -72,6 +72,29 @@ fn load_with_env_expands_session_dir_tilde_from_injected_home() {
 }
 
 #[test]
+fn loads_compaction_settings_subset() {
+    let temp = tempdir().unwrap();
+    let settings_path = temp.path().join("settings.json");
+    fs::write(
+        &settings_path,
+        r#"{
+  "compaction": {
+    "enabled": false,
+    "reserveTokens": 1000,
+    "keepRecentTokens": 2000
+  }
+}"#,
+    )
+    .unwrap();
+
+    let settings = SettingsFile::load(&settings_path).unwrap();
+
+    assert_eq!(settings.headless.compaction.enabled, Some(false));
+    assert_eq!(settings.headless.compaction.reserve_tokens, Some(1000));
+    assert_eq!(settings.headless.compaction.keep_recent_tokens, Some(2000));
+}
+
+#[test]
 fn malformed_json_errors_without_panic() {
     let temp = tempdir().unwrap();
     let settings_path = temp.path().join("settings.json");

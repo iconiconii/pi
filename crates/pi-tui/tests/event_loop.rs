@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, fs, io, path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -15,7 +15,8 @@ use pi_ai_types::{
 };
 use pi_app_config::PathEnv;
 use pi_app_core::{
-    CoreConfig, CoreConfigOptions, CoreMockArg, CoreProviderArg, PromptRunOptions, SessionSelection,
+    AppCoreError, CompactionSummarizer, CompactionSummaryRequest, CoreConfig, CoreConfigOptions,
+    CoreMockArg, CoreProviderArg, PromptRunOptions, SessionSelection,
 };
 use pi_session::{SessionEntry, SessionHeader, SessionStore, list_sessions};
 use pi_tui::{
@@ -459,6 +460,379 @@ async fn abort_finished_carries_aborted_error() {
     assert!(
         aborted,
         "Finished result after abort should be RuntimeError::Aborted"
+    );
+}
+
+#[test]
+fn slash_tree_opens_tree_selector_without_submitting_prompt() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let env = BTreeMap::<String, String>::new();
+
+    session.app_mut().input_mut().insert("/tree");
+    session
+        .submit_input(tx, &env)
+        .expect("slash tree should succeed");
+
+    assert!(!session.is_running());
+    assert_eq!(session.app().state(), PromptState::Idle);
+    assert_eq!(session.app().input().text(), "");
+    assert!(session.app().tree_selector_overlay().is_some());
+    assert!(session.app().transcript().entries().is_empty());
+}
+
+#[test]
+fn slash_fork_opens_fork_tree_selector() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let env = BTreeMap::<String, String>::new();
+
+    session.app_mut().input_mut().insert("/fork");
+    session
+        .submit_input(tx, &env)
+        .expect("slash fork should succeed");
+
+    assert_eq!(
+        session
+            .app()
+            .tree_selector_overlay()
+            .expect("tree selector")
+            .mode(),
+        pi_app_core::SessionTreeMode::Fork
+    );
+}
+
+#[test]
+fn slash_resume_opens_session_selector() {
+    let fixture = CoreFixture::new();
+    let mut session = fixture.make_session();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let env = BTreeMap::<String, String>::new();
+
+    session.app_mut().input_mut().insert("/resume");
+    session
+        .submit_input(tx, &env)
+        .expect("slash resume should succeed");
+
+    assert!(session.app().selector_overlay().is_some());
+    assert_eq!(session.app().input().text(), "");
+}
+
+#[test]
+fn slash_name_appends_session_info_and_clears_input() {
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("slash-name");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let env = BTreeMap::<String, String>::new();
+
+    session.app_mut().input_mut().insert("/name demo session");
+    session
+        .submit_input(tx, &env)
+        .expect("slash name should succeed");
+
+    let reopened = SessionStore::open(&session_path).expect("reopen named session");
+    assert!(matches!(
+        reopened.entries().last(),
+        Some(SessionEntry::SessionInfo(entry)) if entry.name.as_deref() == Some("demo session")
+    ));
+    assert_eq!(session.app().input().text(), "");
+}
+
+#[tokio::test]
+async fn slash_new_rebuilds_idle_runtime_with_empty_transcript() {
+    let fixture = CoreFixture::new();
+    let old_path = fixture.create_session("slash-new-old");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        old_path.to_string_lossy().into_owned(),
+    ));
+    let env = BTreeMap::<String, String>::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+
+    run_session_prompt(&mut session, "old prompt").await;
+    assert!(!session.app().transcript().entries().is_empty());
+
+    session.app_mut().input_mut().insert("/new");
+    session
+        .submit_input(tx, &env)
+        .expect("slash new should succeed");
+
+    assert_eq!(session.app().state(), PromptState::Idle);
+    assert!(session.app().transcript().entries().is_empty());
+    assert_eq!(session.app().input().text(), "");
+    assert_eq!(
+        active_message_count(&old_path),
+        2,
+        "old session should retain only the old prompt turn"
+    );
+    assert_eq!(
+        list_sessions(fixture.config().session_dir)
+            .expect("list sessions")
+            .len(),
+        2,
+        "slash new should create a new session"
+    );
+}
+
+#[tokio::test]
+async fn slash_tree_busy_leaves_input_transcript_and_session_unchanged() {
+    let fixture = CoreFixture::new();
+    let session_path = fixture.create_session("slash-busy-tree");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let env = BTreeMap::<String, String>::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+
+    session
+        .submit_prompt("running".to_owned(), tx.clone())
+        .expect("prompt should start");
+    let transcript_len = session.app().transcript().entries().len();
+    session.app_mut().input_mut().insert("/tree");
+
+    let result = session.submit_input(tx, &env);
+
+    assert!(matches!(result, Err(TuiError::BusyPrompt)));
+    assert_eq!(session.app().input().text(), "/tree");
+    assert_eq!(session.app().transcript().entries().len(), transcript_len);
+    assert!(session.app().tree_selector_overlay().is_none());
+
+    drain_session_prompt(&mut session, &mut rx).await;
+    assert!(
+        active_message_count(&session_path) > 0,
+        "running prompt should still complete in original session"
+    );
+}
+
+#[tokio::test]
+async fn slash_compact_returns_before_summary_finishes() {
+    let fixture = CoreFixture::new();
+    fixture.write_compaction_settings(5);
+    let session_path = fixture.create_session("slash-compact");
+    append_user_message(&session_path, "old prompt with enough context to summarize");
+    append_assistant_message(
+        &session_path,
+        "old response with enough context to summarize",
+    );
+    append_user_message_with_id(&session_path, "entry-user-2", "recent prompt");
+    append_assistant_message_with_id(&session_path, "entry-assistant-2", "recent response");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let env = BTreeMap::<String, String>::new();
+
+    session.app_mut().input_mut().insert("/compact");
+    session
+        .submit_input(tx, &env)
+        .expect("slash compact should start");
+
+    assert_eq!(session.app().state(), PromptState::Compacting);
+    assert!(session.is_running());
+    assert_eq!(session.app().input().text(), "");
+}
+
+#[tokio::test]
+async fn prompt_submission_during_compaction_is_busy_and_keeps_input() {
+    let fixture = CoreFixture::new();
+    fixture.write_compaction_settings(5);
+    let session_path = fixture.create_session("compact-busy");
+    append_user_message(&session_path, "old prompt with enough context to summarize");
+    append_assistant_message(
+        &session_path,
+        "old response with enough context to summarize",
+    );
+    append_user_message_with_id(&session_path, "entry-user-2", "recent prompt");
+    append_assistant_message_with_id(&session_path, "entry-assistant-2", "recent response");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let summarizer = BlockingSummarizer::new();
+    let started = summarizer.started.clone();
+    let release = summarizer.release.clone();
+
+    session
+        .submit_compaction_with_summarizer(tx.clone(), summarizer)
+        .expect("compaction should start");
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("summarizer should start");
+    session
+        .app_mut()
+        .input_mut()
+        .insert("prompt while compacting");
+
+    let result = session.submit_input(tx, &BTreeMap::<String, String>::new());
+
+    assert!(matches!(result, Err(TuiError::BusyPrompt)));
+    assert_eq!(session.app().input().text(), "prompt while compacting");
+    assert_eq!(session.app().state(), PromptState::Compacting);
+
+    release.notify_waiters();
+    drain_compaction(&mut session, &mut rx).await;
+}
+
+#[tokio::test]
+async fn abort_during_compaction_restores_runtime_for_next_prompt() {
+    let fixture = CoreFixture::new();
+    fixture.write_compaction_settings(5);
+    let session_path = fixture.create_session("compact-abort");
+    append_user_message(&session_path, "old prompt with enough context to summarize");
+    append_assistant_message(
+        &session_path,
+        "old response with enough context to summarize",
+    );
+    append_user_message_with_id(&session_path, "entry-user-2", "recent prompt");
+    append_assistant_message_with_id(&session_path, "entry-assistant-2", "recent response");
+    let before = fs::read(&session_path).expect("read session before compaction");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let summarizer = BlockingSummarizer::new();
+    let started = summarizer.started.clone();
+
+    session
+        .submit_compaction_with_summarizer(tx, summarizer)
+        .expect("compaction should start");
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("summarizer should start");
+    session.abort();
+    drain_compaction(&mut session, &mut rx).await;
+
+    assert_eq!(session.app().state(), PromptState::CompactionError);
+    assert_eq!(
+        fs::read(&session_path).expect("read session after abort"),
+        before
+    );
+
+    run_session_prompt(&mut session, "after abort").await;
+    assert!(active_message_count(&session_path) > 4);
+}
+
+#[tokio::test]
+async fn failed_compaction_leaves_session_bytes_and_restores_runtime() {
+    let fixture = CoreFixture::new();
+    fixture.write_compaction_settings(5);
+    let session_path = fixture.create_session("compact-failure");
+    append_user_message(&session_path, "old prompt with enough context to summarize");
+    append_assistant_message(
+        &session_path,
+        "old response with enough context to summarize",
+    );
+    append_user_message_with_id(&session_path, "entry-user-2", "recent prompt");
+    append_assistant_message_with_id(&session_path, "entry-assistant-2", "recent response");
+    let before = fs::read(&session_path).expect("read session before compaction");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+
+    session
+        .submit_compaction_with_summarizer(tx, FailingSummarizer)
+        .expect("compaction should start");
+    drain_compaction(&mut session, &mut rx).await;
+
+    assert_eq!(session.app().state(), PromptState::CompactionError);
+    assert_eq!(
+        fs::read(&session_path).expect("read session after failure"),
+        before
+    );
+
+    run_session_prompt(&mut session, "after failure").await;
+    assert!(active_message_count(&session_path) > 4);
+}
+
+#[tokio::test]
+async fn successful_compaction_appends_entry_and_restores_runtime() {
+    let fixture = CoreFixture::new();
+    fixture.write_compaction_settings(5);
+    let session_path = fixture.create_session("compact-success");
+    append_user_message(&session_path, "old prompt with enough context to summarize");
+    append_assistant_message(
+        &session_path,
+        "old response with enough context to summarize",
+    );
+    append_user_message_with_id(&session_path, "entry-user-2", "recent prompt");
+    append_assistant_message_with_id(&session_path, "entry-assistant-2", "recent response");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        session_path.to_string_lossy().into_owned(),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+
+    session
+        .submit_compaction_with_summarizer(tx, StaticSummarizer("summary text".to_owned()))
+        .expect("compaction should start");
+    drain_compaction(&mut session, &mut rx).await;
+
+    assert_eq!(session.app().state(), PromptState::CompactionComplete);
+    let reopened = SessionStore::open(&session_path).expect("reopen compacted session");
+    assert!(matches!(
+        reopened.entries().last(),
+        Some(SessionEntry::Compaction(entry)) if entry.summary == "summary text"
+    ));
+
+    run_session_prompt(&mut session, "after compaction").await;
+    assert!(active_message_count(&session_path) > 4);
+}
+
+#[tokio::test]
+async fn fork_tree_entry_creates_new_session_from_selected_branch() {
+    let fixture = CoreFixture::new();
+    let source_path = fixture.create_session("fork-source");
+    append_user_message(&source_path, "existing prompt");
+    append_assistant_message(&source_path, "existing response");
+    let mut session = fixture.make_session_with_selection(SessionSelection::Open(
+        source_path.to_string_lossy().into_owned(),
+    ));
+    let env = BTreeMap::<String, String>::new();
+
+    session
+        .fork_tree_entry("entry-assistant", &env)
+        .expect("fork from selected tree entry should succeed");
+
+    assert_eq!(
+        session.app().transcript().entries(),
+        &[
+            TranscriptEntry::User {
+                text: "existing prompt".to_owned(),
+            },
+            TranscriptEntry::Assistant {
+                text: "existing response".to_owned(),
+            },
+        ]
+    );
+    assert!(session.app().tree_selector_overlay().is_none());
+
+    run_session_prompt(&mut session, "fork prompt").await;
+
+    assert_eq!(
+        active_message_count(&source_path),
+        2,
+        "forking must not append to the source session"
+    );
+    let fork_path = list_sessions(fixture.config().session_dir)
+        .expect("list sessions")
+        .into_iter()
+        .find(|summary| {
+            SessionStore::open(&summary.path)
+                .expect("open listed session")
+                .header()
+                .parent_session
+                .as_deref()
+                == Some(source_path.to_string_lossy().as_ref())
+        })
+        .expect("forked session should be listed")
+        .path;
+    assert!(
+        active_message_count(&fork_path) > 2,
+        "next prompt should write to the forked session"
     );
 }
 
@@ -1431,6 +1805,28 @@ async fn drain_session_prompt(
     .expect("prompt should complete within timeout");
 }
 
+async fn drain_compaction(
+    session: &mut TuiSession,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<RuntimeTaskMessage>,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(msg @ RuntimeTaskMessage::CompactionFinished { .. }) => {
+                    session.handle_runtime_message(msg);
+                    return;
+                }
+                Some(msg) => {
+                    session.handle_runtime_message(msg);
+                }
+                None => return,
+            }
+        }
+    })
+    .await
+    .expect("compaction should complete within timeout");
+}
+
 fn active_message_count(path: &PathBuf) -> usize {
     SessionStore::open(path)
         .expect("open session")
@@ -1477,6 +1873,56 @@ impl TuiRuntimeDriver for FakeRuntimeDriver {
 
     fn abort(&mut self) {
         self.abort_count += 1;
+    }
+}
+
+struct StaticSummarizer(String);
+
+#[async_trait::async_trait]
+impl CompactionSummarizer for StaticSummarizer {
+    async fn summarize(
+        &mut self,
+        _request: CompactionSummaryRequest,
+    ) -> Result<String, AppCoreError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct FailingSummarizer;
+
+#[async_trait::async_trait]
+impl CompactionSummarizer for FailingSummarizer {
+    async fn summarize(
+        &mut self,
+        _request: CompactionSummaryRequest,
+    ) -> Result<String, AppCoreError> {
+        Err(AppCoreError::Io(io::Error::other("summary failed")))
+    }
+}
+
+struct BlockingSummarizer {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl BlockingSummarizer {
+    fn new() -> Self {
+        Self {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CompactionSummarizer for BlockingSummarizer {
+    async fn summarize(
+        &mut self,
+        _request: CompactionSummaryRequest,
+    ) -> Result<String, AppCoreError> {
+        self.started.notify_waiters();
+        self.release.notified().await;
+        Ok("released summary".to_owned())
     }
 }
 
@@ -1603,6 +2049,21 @@ impl CoreFixture {
         .expect("write auth file");
     }
 
+    fn write_compaction_settings(&self, keep_recent_tokens: u64) {
+        fs::write(
+            self.settings_path(),
+            json!({
+                "compaction": {
+                    "enabled": true,
+                    "reserveTokens": 1024,
+                    "keepRecentTokens": keep_recent_tokens,
+                },
+            })
+            .to_string(),
+        )
+        .expect("write compaction settings");
+    }
+
     fn create_session(&self, id: &str) -> PathBuf {
         let config = self.config();
         fs::create_dir_all(&config.session_dir).expect("create session dir");
@@ -1623,9 +2084,13 @@ impl CoreFixture {
 }
 
 fn append_user_message(path: &PathBuf, text: &str) {
-    append_message(
+    append_user_message_with_id(path, "entry-user", text);
+}
+
+fn append_user_message_with_id(path: &PathBuf, id: &str, text: &str) {
+    append_message_with_id(
         path,
-        "user",
+        id,
         AiMessage::User(UserMessage {
             content: UserContent::Text(text.to_owned()),
             timestamp: 1,
@@ -1634,9 +2099,13 @@ fn append_user_message(path: &PathBuf, text: &str) {
 }
 
 fn append_assistant_message(path: &PathBuf, text: &str) {
-    append_message(
+    append_assistant_message_with_id(path, "entry-assistant", text);
+}
+
+fn append_assistant_message_with_id(path: &PathBuf, id: &str, text: &str) {
+    append_message_with_id(
         path,
-        "assistant",
+        id,
         AiMessage::Assistant(AssistantMessage {
             content: vec![AssistantContentPart::Text {
                 text: text.to_owned(),
@@ -1656,12 +2125,12 @@ fn append_assistant_message(path: &PathBuf, text: &str) {
     );
 }
 
-fn append_message(path: &PathBuf, suffix: &str, message: AiMessage) {
+fn append_message_with_id(path: &PathBuf, id: &str, message: AiMessage) {
     let mut store = SessionStore::open(path).expect("open session");
     let parent_id = store.last_entry_id().map(str::to_owned);
     store
         .append(SessionEntry::Message(pi_session::MessageEntry {
-            id: format!("entry-{suffix}"),
+            id: id.to_owned(),
             parent_id,
             timestamp: "2026-05-11T00:00:00.000Z".to_owned(),
             message,

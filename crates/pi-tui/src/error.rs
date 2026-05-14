@@ -9,6 +9,8 @@ pub enum TuiError {
     #[error("{0}")]
     Runtime(#[from] pi_agent_runtime::RuntimeError),
     #[error("{0}")]
+    Slash(#[from] crate::slash::SlashError),
+    #[error("{0}")]
     Io(#[from] io::Error),
     #[error("a prompt is already running")]
     BusyPrompt,
@@ -24,4 +26,8 @@ pub enum TuiError {
     MissingOpenAiAuthForPrompt,
     #[error("runtime was lost after a task crash and cannot accept new prompts: {message}")]
     RuntimeLost { message: String },
+    #[error("slash command /{command} is not supported yet")]
+    UnsupportedSlashCommand { command: String },
+    #[error("compaction was aborted")]
+    CompactionAborted,
 }

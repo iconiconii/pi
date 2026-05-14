@@ -7,7 +7,8 @@ mod types;
 
 pub use error::SessionError;
 pub use store::{SessionStore, SessionSummary, list_sessions, resolve_session};
+pub use tree::{SessionTree, SessionTreeEntryType, SessionTreeNode};
 pub use types::{
-    MessageEntry, ModelChangeEntry, SessionEntry, SessionHeader, SessionInfoEntry,
-    ThinkingLevelChangeEntry,
+    BranchSummaryEntry, CompactionEntry, CustomEntry, CustomMessageEntry, LabelEntry, MessageEntry,
+    ModelChangeEntry, SessionEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
 };

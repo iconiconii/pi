@@ -28,6 +28,15 @@ pub enum SessionError {
     BranchCycle { id: String },
     #[error("session branch contains duplicate entry id {id}")]
     DuplicateEntryId { id: String },
+    #[error("session entry {id} was not found")]
+    EntryNotFound { id: String },
+    #[error(
+        "compaction entry {compaction_id} first kept entry {first_kept_entry_id} is not on the active branch"
+    )]
+    CompactionBoundaryMissing {
+        compaction_id: String,
+        first_kept_entry_id: String,
+    },
     #[error("invalid session selector {selector}")]
     InvalidSessionSelector { selector: String },
     #[error("session selector {selector} did not match any session in {session_dir}")]

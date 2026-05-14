@@ -157,7 +157,11 @@ fn active_prompt_response(
             *shutdown = true;
             RpcResponse::success(id, RpcResponseResult::Shutdown {})
         }
-        RpcCommand::Prompt { .. } | RpcCommand::GetState { .. } => {
+        RpcCommand::Prompt { .. }
+        | RpcCommand::GetState { .. }
+        | RpcCommand::GetTree { .. }
+        | RpcCommand::SwitchLeaf { .. }
+        | RpcCommand::Compact { .. } => {
             RpcResponse::error(id, RpcError::coded("prompt already in progress", "busy"))
         }
     }
@@ -210,7 +214,10 @@ fn parse_command(line: &str) -> Result<RpcCommand, RpcResponse> {
         ));
     };
 
-    if !matches!(command_type, "prompt" | "get_state" | "abort" | "shutdown") {
+    if !matches!(
+        command_type,
+        "prompt" | "get_state" | "get_tree" | "switch_leaf" | "compact" | "abort" | "shutdown"
+    ) {
         return Err(RpcResponse::error(
             id,
             RpcError::coded("unknown command", "unknown_command"),

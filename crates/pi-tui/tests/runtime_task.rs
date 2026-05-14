@@ -8,8 +8,8 @@ use pi_ai_types::model::{ModelId, ProviderId};
 use pi_ai_types::{model::ThinkingLevel, runtime::RuntimeEvent};
 use pi_app_config::PathEnv;
 use pi_app_core::{
-    CoreConfig, CoreConfigOptions, CoreMockArg, PromptRunOptions, SessionSelection,
-    prepare_prompt_run,
+    CoreCompactionResult, CoreConfig, CoreConfigOptions, CoreMockArg, PromptRunOptions,
+    SessionSelection, prepare_prompt_run,
 };
 use pi_session::{SessionHeader, SessionStore};
 use pi_tui::{
@@ -98,7 +98,11 @@ async fn submit_prompt_returns_before_runtime_finishes() {
             match rx.recv().await {
                 Some(RuntimeTaskMessage::Finished { .. }) => return true,
                 Some(RuntimeTaskMessage::Event(_)) => {}
-                Some(RuntimeTaskMessage::Crashed { .. }) | None => return false,
+                Some(
+                    RuntimeTaskMessage::CompactionFinished { .. }
+                    | RuntimeTaskMessage::Crashed { .. },
+                )
+                | None => return false,
             }
         }
     })
@@ -147,7 +151,9 @@ async fn completion_restores_runtime_for_second_prompt() {
                 controller.finish(runtime);
                 break;
             }
-            RuntimeTaskMessage::Event(_) | RuntimeTaskMessage::Crashed { .. } => {}
+            RuntimeTaskMessage::Event(_)
+            | RuntimeTaskMessage::CompactionFinished { .. }
+            | RuntimeTaskMessage::Crashed { .. } => {}
         }
     }
 
@@ -175,7 +181,9 @@ async fn completion_restores_runtime_for_second_prompt() {
                 break false;
             }
             RuntimeTaskMessage::Event(RuntimeEvent::AssistantText { .. }) => break true,
-            RuntimeTaskMessage::Event(_) | RuntimeTaskMessage::Crashed { .. } => {}
+            RuntimeTaskMessage::Event(_)
+            | RuntimeTaskMessage::CompactionFinished { .. }
+            | RuntimeTaskMessage::Crashed { .. } => {}
         }
     };
 
@@ -323,6 +331,90 @@ async fn drop_while_running_cancels_prompt_task() {
         channel_closed.is_none(),
         "drop should not emit a UI message"
     );
+}
+
+#[tokio::test]
+async fn submit_compaction_returns_before_task_finishes_and_blocks_prompts() {
+    let fixture = CoreFixture::new();
+    let mut controller = fixture.make_controller();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    controller
+        .start_compaction(tx.clone(), {
+            let started = started.clone();
+            let release = release.clone();
+            move |runtime, _abort| async move {
+                started.notify_waiters();
+                release.notified().await;
+                (runtime, Ok(None::<CoreCompactionResult>))
+            }
+        })
+        .expect("compaction should start");
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compaction task should start");
+    assert!(controller.is_running());
+
+    let prompt_result = controller.submit_prompt("busy".to_owned(), tx);
+    assert!(matches!(prompt_result, Err(TuiError::BusyPrompt)));
+
+    release.notify_waiters();
+    let runtime = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(RuntimeTaskMessage::CompactionFinished { runtime, result }) => {
+                    assert!(result.expect("compaction result should succeed").is_none());
+                    return runtime;
+                }
+                Some(_) => {}
+                None => panic!("compaction channel closed before finish"),
+            }
+        }
+    })
+    .await
+    .expect("compaction should finish");
+    controller.finish(runtime);
+
+    assert!(!controller.is_running());
+}
+
+#[tokio::test]
+async fn abort_while_compacting_restores_runtime_with_error() {
+    let fixture = CoreFixture::new();
+    let mut controller = fixture.make_controller();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RuntimeTaskMessage>();
+
+    controller
+        .start_compaction(tx.clone(), move |runtime, mut abort| async move {
+            abort.cancelled().await;
+            (runtime, Err(TuiError::CompactionAborted))
+        })
+        .expect("compaction should start");
+
+    controller.abort();
+
+    let runtime = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(RuntimeTaskMessage::CompactionFinished { runtime, result }) => {
+                    assert!(matches!(result, Err(TuiError::CompactionAborted)));
+                    return runtime;
+                }
+                Some(_) => {}
+                None => panic!("compaction channel closed before finish"),
+            }
+        }
+    })
+    .await
+    .expect("aborted compaction should finish");
+    controller.finish(runtime);
+
+    controller
+        .submit_prompt("after abort".to_owned(), tx)
+        .expect("runtime should accept prompts after compaction abort");
 }
 
 fn pending_runtime(

@@ -18,6 +18,22 @@ pub enum RpcCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    GetTree {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    SwitchLeaf {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "entryId")]
+        entry_id: String,
+    },
+    Compact {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
     Shutdown {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -31,6 +47,9 @@ impl RpcCommand {
             Self::Prompt { id, .. }
             | Self::GetState { id }
             | Self::Abort { id }
+            | Self::GetTree { id }
+            | Self::SwitchLeaf { id, .. }
+            | Self::Compact { id, .. }
             | Self::Shutdown { id } => id.as_ref(),
         }
     }
@@ -195,6 +214,18 @@ pub enum RpcResponseResult {
         state: Box<RpcSessionState>,
     },
     Abort {},
+    Tree {
+        rows: Vec<RpcTreeRow>,
+    },
+    SwitchLeaf {},
+    Compacted {
+        #[serde(rename = "entryId")]
+        entry_id: String,
+        #[serde(rename = "firstKeptEntryId")]
+        first_kept_entry_id: String,
+        #[serde(rename = "tokensBefore")]
+        tokens_before: u64,
+    },
     Shutdown {},
 }
 
@@ -243,6 +274,40 @@ pub struct RpcSessionState {
         default
     )]
     pub active_prompt: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcTreeRowKind {
+    Message,
+    Compaction,
+    BranchSummary,
+    Label,
+    ModelChange,
+    ThinkingLevelChange,
+    SessionInfo,
+    Custom,
+    CustomMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcTreeRow {
+    pub entry_id: String,
+    pub parent_id: Option<String>,
+    pub depth: usize,
+    pub kind: RpcTreeRowKind,
+    pub label: Option<String>,
+    pub timestamp: String,
+    pub on_active_path: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcCompactedResult {
+    pub entry_id: String,
+    pub first_kept_entry_id: String,
+    pub tokens_before: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]

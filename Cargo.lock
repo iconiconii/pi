@@ -1267,6 +1267,8 @@ dependencies = [
 name = "pi-app-core"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "futures",
  "pi-agent-runtime",
  "pi-ai-provider",
  "pi-ai-test-support",
@@ -1277,6 +1279,7 @@ dependencies = [
  "pi-provider-registry",
  "pi-session",
  "pi-tools",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1430,6 +1433,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-width 0.2.0",
+ "uuid",
  "wiremock",
 ]
 

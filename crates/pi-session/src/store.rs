@@ -8,10 +8,14 @@ use std::{
 
 use pi_ai_types::message::AiMessage;
 
+use crate::tree::SessionTree;
 use crate::{
     error::SessionError,
     tree,
-    types::{SessionEntry, SessionHeader, SessionInfoEntry},
+    types::{
+        BranchSummaryEntry, CompactionEntry, LabelEntry, SessionEntry, SessionHeader,
+        SessionInfoEntry,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +34,7 @@ pub struct SessionStore {
     path: PathBuf,
     header: SessionHeader,
     entries: Vec<SessionEntry>,
+    active_leaf_id: Option<String>,
 }
 
 impl SessionStore {
@@ -68,6 +73,7 @@ impl SessionStore {
             path,
             header,
             entries: vec![header_entry],
+            active_leaf_id: None,
         })
     }
 
@@ -112,10 +118,14 @@ impl SessionStore {
             path,
             header: header.clone(),
             entries,
+            active_leaf_id: None,
         })
     }
 
     /// Appends one newline-delimited JSON session entry.
+    ///
+    /// Appending any non-header entry advances the in-memory active cursor to the appended entry
+    /// id so subsequent reads follow the branch that just received new writes.
     ///
     /// # Errors
     ///
@@ -123,11 +133,52 @@ impl SessionStore {
     /// serialized, or the bytes cannot be written.
     pub fn append(&mut self, entry: SessionEntry) -> Result<(), SessionError> {
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        let appended_entry_id = tree::entry_id(&entry).map(str::to_owned);
 
         write_entry(&mut file, &entry)?;
         self.entries.push(entry);
+        self.active_leaf_id = appended_entry_id;
 
         Ok(())
+    }
+
+    /// Appends a compaction summary entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the entry cannot be appended to the JSONL session file.
+    pub fn append_compaction(&mut self, entry: CompactionEntry) -> Result<(), SessionError> {
+        self.append(SessionEntry::Compaction(entry))
+    }
+
+    /// Appends a branch summary entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the entry cannot be appended to the JSONL session file.
+    pub fn append_branch_summary(&mut self, entry: BranchSummaryEntry) -> Result<(), SessionError> {
+        self.append(SessionEntry::BranchSummary(entry))
+    }
+
+    /// Appends a branch label entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the entry cannot be appended to the JSONL session file.
+    pub fn append_label(&mut self, entry: LabelEntry) -> Result<(), SessionError> {
+        self.append(SessionEntry::Label(entry))
+    }
+
+    /// Appends session metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the entry cannot be appended to the JSONL session file.
+    pub fn append_session_info_entry(
+        &mut self,
+        entry: SessionInfoEntry,
+    ) -> Result<(), SessionError> {
+        self.append(SessionEntry::SessionInfo(entry))
     }
 
     #[must_use]
@@ -150,6 +201,45 @@ impl SessionStore {
         self.entries.iter().rev().find_map(tree::entry_id)
     }
 
+    #[must_use]
+    /// Returns the current in-memory cursor if one has been selected or advanced by append;
+    /// otherwise falls back to the latest entry id in the file.
+    pub fn leaf_id(&self) -> Option<&str> {
+        self.active_leaf_id
+            .as_deref()
+            .or_else(|| self.last_entry_id())
+    }
+
+    /// Switches the in-memory active cursor without mutating the JSONL file.
+    ///
+    /// The selected entry does not need to be terminal. Appending after switching advances the
+    /// cursor to the newly appended entry id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the entry is missing.
+    pub fn switch_leaf(&mut self, entry_id: &str) -> Result<(), SessionError> {
+        if self.entry(entry_id).is_none() {
+            return Err(SessionError::EntryNotFound {
+                id: entry_id.to_owned(),
+            });
+        }
+
+        self.active_leaf_id = Some(entry_id.to_owned());
+        Ok(())
+    }
+
+    pub fn reset_leaf(&mut self) {
+        self.active_leaf_id = None;
+    }
+
+    #[must_use]
+    pub fn entry(&self, entry_id: &str) -> Option<&SessionEntry> {
+        self.entries
+            .iter()
+            .find(|entry| tree::entry_id(entry) == Some(entry_id))
+    }
+
     /// Creates a new JSONL session by copying only the active branch entries.
     ///
     /// # Errors
@@ -161,11 +251,32 @@ impl SessionStore {
         path: impl AsRef<Path>,
         header: SessionHeader,
     ) -> Result<Self, SessionError> {
-        let branch = tree::active_branch(&self.entries)?;
+        let branch = self.branch_entries_from(None)?;
         let mut fork = Self::create_new(path, header)?;
 
         for entry in branch {
-            fork.append(entry.clone())?;
+            fork.append(entry)?;
+        }
+
+        Ok(fork)
+    }
+
+    /// Creates a new JSONL session from the selected branch and matching labels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the branch is invalid or the target file cannot be written.
+    pub fn clone_branch_to(
+        &self,
+        leaf_id: &str,
+        path: impl AsRef<Path>,
+        header: SessionHeader,
+    ) -> Result<Self, SessionError> {
+        let branch = tree::clone_branch_entries(&self.entries, leaf_id)?;
+        let mut fork = Self::create_new(path, header)?;
+
+        for entry in branch {
+            fork.append(entry)?;
         }
 
         Ok(fork)
@@ -178,7 +289,7 @@ impl SessionStore {
     /// Returns [`SessionError`] if the active branch contains duplicate entry ids, references a
     /// missing parent, or contains a cycle.
     pub fn active_messages(&self) -> Result<Vec<AiMessage>, SessionError> {
-        tree::active_messages(&self.entries)
+        tree::active_messages(&self.entries, self.leaf_id())
     }
 
     /// Returns cloned entries from the active leaf branch, excluding the session header.
@@ -188,7 +299,31 @@ impl SessionStore {
     /// Returns [`SessionError`] if the active branch contains duplicate entry ids, references a
     /// missing parent, or contains a cycle.
     pub fn active_branch_entries(&self) -> Result<Vec<SessionEntry>, SessionError> {
-        tree::active_branch(&self.entries).map(|entries| entries.into_iter().cloned().collect())
+        self.branch_entries_from(None)
+    }
+
+    /// Returns cloned entries from the selected branch, excluding the session header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the branch contains duplicate entry ids, references a missing
+    /// parent, or contains a cycle.
+    pub fn branch_entries_from(
+        &self,
+        leaf_id: Option<&str>,
+    ) -> Result<Vec<SessionEntry>, SessionError> {
+        tree::branch_entries(&self.entries, leaf_id.or(self.leaf_id()))
+            .map(|entries| entries.into_iter().cloned().collect())
+    }
+
+    /// Builds a flat session tree for the current active leaf selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if the session graph contains duplicate ids or the active path is
+    /// invalid.
+    pub fn session_tree(&self) -> Result<SessionTree, SessionError> {
+        tree::session_tree(&self.entries, self.leaf_id())
     }
 }
 
@@ -303,8 +438,13 @@ fn latest_session_name(entries: &[SessionEntry]) -> Option<String> {
         SessionEntry::SessionInfo(SessionInfoEntry { name, .. }) => name.clone(),
         SessionEntry::Session(_)
         | SessionEntry::Message(_)
+        | SessionEntry::Compaction(_)
+        | SessionEntry::BranchSummary(_)
+        | SessionEntry::Label(_)
         | SessionEntry::ModelChange(_)
-        | SessionEntry::ThinkingLevelChange(_) => None,
+        | SessionEntry::ThinkingLevelChange(_)
+        | SessionEntry::Custom(_)
+        | SessionEntry::CustomMessage(_) => None,
     })
 }
 

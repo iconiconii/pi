@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::future::Future;
+
 use pi_agent_runtime::{AgentRuntime, RuntimeAbortHandle, RuntimeError};
 use pi_ai_provider::ProviderClient;
 use pi_ai_types::runtime::RuntimeEvent;
+use pi_app_core::CoreCompactionResult;
 use tokio::{
-    sync::mpsc::UnboundedSender,
+    sync::{mpsc::UnboundedSender, watch},
     task::{AbortHandle, JoinHandle},
 };
 
@@ -15,6 +18,10 @@ pub enum RuntimeTaskMessage {
     Finished {
         runtime: Box<AgentRuntime<Box<dyn ProviderClient>>>,
         result: Result<(), RuntimeError>,
+    },
+    CompactionFinished {
+        runtime: Box<AgentRuntime<Box<dyn ProviderClient>>>,
+        result: Result<Option<CoreCompactionResult>, TuiError>,
     },
     /// Sent by the join monitor when the prompt task exits without sending `Finished`
     /// (e.g. due to a panic). The runtime is permanently lost in this case.
@@ -35,6 +42,11 @@ enum ControllerState {
         /// Awaits the prompt task; cancelled on Drop to prevent the monitor from outliving us.
         monitor: JoinHandle<()>,
     },
+    Compacting {
+        abort: BackgroundAbortHandle,
+        task_abort: AbortHandle,
+        monitor: JoinHandle<()>,
+    },
     /// Runtime was lost after a task crash; no new prompts can be submitted.
     Lost {
         message: String,
@@ -49,6 +61,41 @@ pub struct RuntimeController {
     state: ControllerState,
 }
 
+#[derive(Clone)]
+pub struct BackgroundAbortHandle {
+    tx: watch::Sender<bool>,
+}
+
+pub struct BackgroundAbortSignal {
+    rx: watch::Receiver<bool>,
+}
+
+impl BackgroundAbortHandle {
+    fn new_pair() -> (Self, BackgroundAbortSignal) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, BackgroundAbortSignal { rx })
+    }
+
+    pub fn abort(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+impl BackgroundAbortSignal {
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&mut self) {
+        while !self.is_aborted() {
+            if self.rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
 impl RuntimeController {
     #[must_use]
     pub fn new(runtime: AgentRuntime<Box<dyn ProviderClient>>) -> Self {
@@ -59,7 +106,10 @@ impl RuntimeController {
 
     #[must_use]
     pub fn is_running(&self) -> bool {
-        matches!(self.state, ControllerState::Running { .. })
+        matches!(
+            self.state,
+            ControllerState::Running { .. } | ControllerState::Compacting { .. }
+        )
     }
 
     /// Spawns a task to run the prompt, streaming events through `tx`.
@@ -77,7 +127,9 @@ impl RuntimeController {
         tx: UnboundedSender<RuntimeTaskMessage>,
     ) -> Result<(), TuiError> {
         match &self.state {
-            ControllerState::Running { .. } => return Err(TuiError::BusyPrompt),
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                return Err(TuiError::BusyPrompt);
+            }
             ControllerState::Lost { message } | ControllerState::Blocked { message } => {
                 return Err(TuiError::RuntimeLost {
                     message: message.clone(),
@@ -123,9 +175,119 @@ impl RuntimeController {
         Ok(())
     }
 
+    /// Starts a background compaction task using the owned runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` if runtime work is already in flight, or
+    /// `TuiError::RuntimeLost` if the runtime cannot be reused.
+    pub fn start_compaction<F, Fut>(
+        &mut self,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+        run: F,
+    ) -> Result<(), TuiError>
+    where
+        F: FnOnce(Box<AgentRuntime<Box<dyn ProviderClient>>>, BackgroundAbortSignal) -> Fut
+            + Send
+            + 'static,
+        Fut: Future<
+                Output = (
+                    Box<AgentRuntime<Box<dyn ProviderClient>>>,
+                    Result<Option<CoreCompactionResult>, TuiError>,
+                ),
+            > + Send
+            + 'static,
+    {
+        match &self.state {
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                return Err(TuiError::BusyPrompt);
+            }
+            ControllerState::Lost { message } | ControllerState::Blocked { message } => {
+                return Err(TuiError::RuntimeLost {
+                    message: message.clone(),
+                });
+            }
+            ControllerState::Idle(_) => {}
+        }
+
+        let ControllerState::Idle(runtime) = std::mem::replace(
+            &mut self.state,
+            ControllerState::Lost {
+                message: "transitioning".to_owned(),
+            },
+        ) else {
+            unreachable!("just matched Idle above");
+        };
+
+        let (abort, abort_signal) = BackgroundAbortHandle::new_pair();
+        let monitor_tx = tx.clone();
+        let task_handle = tokio::spawn(async move {
+            let (runtime, result) = run(runtime, abort_signal).await;
+            let _ = tx.send(RuntimeTaskMessage::CompactionFinished { runtime, result });
+        });
+        let task_abort = task_handle.abort_handle();
+        let monitor = spawn_join_monitor(task_handle, monitor_tx);
+        self.state = ControllerState::Compacting {
+            abort,
+            task_abort,
+            monitor,
+        };
+        Ok(())
+    }
+
     pub fn abort(&self) {
-        if let ControllerState::Running { runtime_abort, .. } = &self.state {
-            runtime_abort.abort();
+        match &self.state {
+            ControllerState::Running { runtime_abort, .. } => runtime_abort.abort(),
+            ControllerState::Compacting { abort, .. } => abort.abort(),
+            ControllerState::Idle(_)
+            | ControllerState::Lost { .. }
+            | ControllerState::Blocked { .. } => {}
+        }
+    }
+
+    /// Applies a read-only closure to the idle runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` if runtime work is in flight, or `TuiError::RuntimeLost`
+    /// if the runtime cannot be reused.
+    pub fn try_with_idle_runtime<R>(
+        &self,
+        apply: impl FnOnce(&AgentRuntime<Box<dyn ProviderClient>>) -> Result<R, TuiError>,
+    ) -> Result<R, TuiError> {
+        match &self.state {
+            ControllerState::Idle(runtime) => apply(runtime),
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                Err(TuiError::BusyPrompt)
+            }
+            ControllerState::Lost { message } | ControllerState::Blocked { message } => {
+                Err(TuiError::RuntimeLost {
+                    message: message.clone(),
+                })
+            }
+        }
+    }
+
+    /// Applies a mutable closure to the idle runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` if runtime work is in flight, or `TuiError::RuntimeLost`
+    /// if the runtime cannot be reused.
+    pub fn try_with_idle_runtime_mut<R>(
+        &mut self,
+        apply: impl FnOnce(&mut AgentRuntime<Box<dyn ProviderClient>>) -> Result<R, TuiError>,
+    ) -> Result<R, TuiError> {
+        match &mut self.state {
+            ControllerState::Idle(runtime) => apply(runtime),
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                Err(TuiError::BusyPrompt)
+            }
+            ControllerState::Lost { message } | ControllerState::Blocked { message } => {
+                Err(TuiError::RuntimeLost {
+                    message: message.clone(),
+                })
+            }
         }
     }
 
@@ -138,7 +300,9 @@ impl RuntimeController {
     pub fn ensure_idle(&self) -> Result<(), TuiError> {
         match &self.state {
             ControllerState::Idle(_) | ControllerState::Blocked { .. } => Ok(()),
-            ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                Err(TuiError::BusyPrompt)
+            }
             ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
                 message: message.clone(),
             }),
@@ -160,7 +324,9 @@ impl RuntimeController {
                 self.state = ControllerState::Idle(Box::new(runtime));
                 Ok(())
             }
-            ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                Err(TuiError::BusyPrompt)
+            }
             ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
                 message: message.clone(),
             }),
@@ -191,7 +357,9 @@ impl RuntimeController {
                 self.state = ControllerState::Blocked { message };
                 Ok(())
             }
-            ControllerState::Running { .. } => Err(TuiError::BusyPrompt),
+            ControllerState::Running { .. } | ControllerState::Compacting { .. } => {
+                Err(TuiError::BusyPrompt)
+            }
             ControllerState::Lost { message } => Err(TuiError::RuntimeLost {
                 message: message.clone(),
             }),
@@ -206,15 +374,28 @@ impl Drop for RuntimeController {
         // 2. Cancel the prompt tokio task directly so it cannot run further even if
         //    the runtime abort signal is not checked promptly.
         // 3. Cancel the monitor task so it does not outlive the controller.
-        if let ControllerState::Running {
-            runtime_abort,
-            prompt_abort,
-            monitor,
-        } = &self.state
-        {
-            runtime_abort.abort();
-            prompt_abort.abort();
-            monitor.abort();
+        match &self.state {
+            ControllerState::Running {
+                runtime_abort,
+                prompt_abort,
+                monitor,
+            } => {
+                runtime_abort.abort();
+                prompt_abort.abort();
+                monitor.abort();
+            }
+            ControllerState::Compacting {
+                abort,
+                task_abort,
+                monitor,
+            } => {
+                abort.abort();
+                task_abort.abort();
+                monitor.abort();
+            }
+            ControllerState::Idle(_)
+            | ControllerState::Lost { .. }
+            | ControllerState::Blocked { .. } => {}
         }
     }
 }

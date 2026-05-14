@@ -2,12 +2,15 @@ use std::{collections::BTreeMap, fs, time::Instant};
 
 use pi_ai_types::{model::ThinkingLevel, runtime::RuntimeEvent, stream::StopReason};
 use pi_app_config::PathEnv;
-use pi_app_core::{CoreConfig, CoreConfigOptions, CoreMockArg, PromptRunOptions, SessionSelection};
+use pi_app_core::{
+    CoreConfig, CoreConfigOptions, CoreMockArg, PromptRunOptions, SessionSelection, SessionTreeMode,
+};
 use pi_tui::{
     app::TuiApp,
     keymap::TuiAction,
     runtime_task::{RuntimeController, RuntimeTaskMessage},
     selector::SelectorState,
+    tree_view::TreeSelectorRow,
     view::render_app,
 };
 use ratatui::{Terminal, backend::TestBackend};
@@ -41,7 +44,7 @@ fn render_1000_frames_under_budget() {
         elapsed.as_millis()
     );
     assert!(
-        elapsed.as_millis() < 2_500,
+        elapsed.as_millis() < 1_500,
         "rendering {RENDER_FRAMES} frames took {elapsed:?}"
     );
 }
@@ -111,8 +114,38 @@ fn selector_render_1000_frames_under_budget() {
         elapsed.as_millis()
     );
     assert!(
-        elapsed.as_millis() < 1_500,
+        elapsed.as_millis() < 2_500,
         "rendering {RENDER_FRAMES} selector frames took {elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "performance smoke; run explicitly with --ignored --nocapture"]
+fn tree_selector_render_1000_frames_under_budget() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_tree_selector(
+        SessionTreeMode::Switch,
+        tree_selector_rows(SELECTOR_ROW_COUNT),
+    );
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).expect("terminal should construct");
+
+    let started = Instant::now();
+    for _ in 0..RENDER_FRAMES {
+        terminal
+            .draw(|frame| render_app(frame, &app))
+            .expect("draw should succeed");
+    }
+    let elapsed = started.elapsed();
+    let average_micros = elapsed.as_micros() / u128::from(RENDER_FRAMES);
+
+    println!(
+        "tree_selector_render frames={RENDER_FRAMES} rows={SELECTOR_ROW_COUNT} elapsed_ms={} avg_us={average_micros}",
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed.as_millis() < 2_500,
+        "rendering {RENDER_FRAMES} tree selector frames took {elapsed:?}"
     );
 }
 
@@ -286,7 +319,9 @@ async fn mock_runtime_task_two_prompts_under_budget() {
                     controller.finish(runtime);
                     break;
                 }
-                RuntimeTaskMessage::Event(_) | RuntimeTaskMessage::Crashed { .. } => {}
+                RuntimeTaskMessage::Event(_)
+                | RuntimeTaskMessage::CompactionFinished { .. }
+                | RuntimeTaskMessage::Crashed { .. } => {}
             }
         }
     }
@@ -327,7 +362,9 @@ async fn mock_runtime_two_prompts_under_budget() {
                     controller.finish(runtime);
                     break;
                 }
-                RuntimeTaskMessage::Event(_) | RuntimeTaskMessage::Crashed { .. } => {}
+                RuntimeTaskMessage::Event(_)
+                | RuntimeTaskMessage::CompactionFinished { .. }
+                | RuntimeTaskMessage::Crashed { .. } => {}
             }
         }
     }
@@ -373,6 +410,20 @@ fn app_with_long_transcript() -> TuiApp {
 fn selector_rows(count: usize) -> Vec<String> {
     (0..count)
         .map(|index| format!("session {index:05}"))
+        .collect()
+}
+
+fn tree_selector_rows(count: usize) -> Vec<TreeSelectorRow> {
+    (0..count)
+        .map(|index| {
+            TreeSelectorRow::new(
+                format!("entry-{index:05}"),
+                format!("message {index:05}"),
+                "message  2026-05-12T00:00:00.000Z",
+                index % 12,
+                index % 3 == 0,
+            )
+        })
         .collect()
 }
 

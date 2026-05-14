@@ -1,7 +1,9 @@
+use pi_app_core::SessionTreeMode;
 use pi_tui::{
     app::{PromptState, TuiApp},
     auth_setup::AuthProviderRow,
     keymap::TuiAction,
+    tree_view::TreeSelectorRow,
     view::render_app,
 };
 use ratatui::{Terminal, backend::TestBackend};
@@ -41,6 +43,23 @@ fn error_app_renders_error_status() {
 
     assert!(screen.contains("Error"));
     assert!(screen.contains("provider failed"));
+}
+
+#[test]
+fn compaction_statuses_render() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+
+    app.begin_compaction();
+    assert!(render_to_string(&app, 80, 12).contains("Compacting"));
+
+    app.complete_compaction();
+    assert!(render_to_string(&app, 80, 12).contains("Compacted"));
+
+    app.begin_compaction();
+    app.fail_compaction("summary failed");
+    let screen = render_to_string(&app, 80, 12);
+    assert!(screen.contains("Compaction Error"));
+    assert!(screen.contains("summary failed"));
 }
 
 #[test]
@@ -163,6 +182,47 @@ fn selector_narrow_width_does_not_overflow_or_panic() {
     let screen = render_to_string(&app, 16, 8);
 
     assert!(!screen.is_empty());
+}
+
+#[test]
+fn tree_selector_rows_render_with_indent_and_active_marker() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_tree_selector(
+        SessionTreeMode::Switch,
+        vec![
+            TreeSelectorRow::new("u1", "root prompt", "message  2026", 0, true),
+            TreeSelectorRow::new("a1", "assistant reply", "message  2026", 1, true),
+            TreeSelectorRow::new("u2", "alternate", "message  2026", 1, false),
+        ],
+    );
+
+    let screen = render_to_string(&app, 80, 16);
+
+    assert!(screen.contains("Session Tree"));
+    assert!(screen.contains("> * root prompt"));
+    assert!(screen.contains("  * assistant reply"));
+    assert!(screen.contains("    alternate"));
+    assert!(screen.contains("message  2026"));
+}
+
+#[test]
+fn tree_selector_narrow_width_does_not_overflow_or_panic() {
+    let mut app = TuiApp::new("openai-text", "openai-text");
+    app.open_tree_selector(
+        SessionTreeMode::Fork,
+        vec![TreeSelectorRow::new(
+            "long",
+            "a very long tree row that must be clipped before rendering",
+            "message  2026-05-12T00:00:00.000Z",
+            3,
+            true,
+        )],
+    );
+
+    let screen = render_to_string(&app, 16, 8);
+
+    assert!(!screen.is_empty());
+    assert!(screen.contains("Fork"));
 }
 
 #[test]

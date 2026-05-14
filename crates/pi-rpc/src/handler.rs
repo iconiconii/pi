@@ -3,11 +3,11 @@ use pi_ai_types::runtime::RuntimeEvent;
 use std::sync::Arc;
 
 use crate::types::{
-    RpcCommand, RpcError, RpcOutput, RpcPromptResult, RpcResponse, RpcResponseResult,
-    RpcSessionState,
+    RpcCommand, RpcCompactedResult, RpcError, RpcOutput, RpcPromptResult, RpcResponse,
+    RpcResponseResult, RpcSessionState, RpcTreeRow,
 };
 
-#[async_trait]
+#[async_trait(?Send)]
 pub trait RpcRuntime {
     async fn prompt<F>(&mut self, message: String, sink: F) -> Result<RpcPromptResult, RpcError>
     where
@@ -15,6 +15,12 @@ pub trait RpcRuntime {
 
     async fn state(&self) -> Result<RpcSessionState, RpcError>;
     async fn abort(&mut self) -> Result<(), RpcError>;
+    async fn tree(&self) -> Result<Vec<RpcTreeRow>, RpcError>;
+    async fn switch_leaf(&mut self, entry_id: String) -> Result<(), RpcError>;
+    async fn compact(
+        &mut self,
+        instructions: Option<String>,
+    ) -> Result<RpcCompactedResult, RpcError>;
 
     fn active_abort(&self) -> Option<RpcActiveAbort> {
         None
@@ -117,6 +123,29 @@ where
                 Ok(()) => RpcResponse::success(id, RpcResponseResult::Abort {}),
                 Err(error) => RpcResponse::error(id, error),
             },
+            RpcCommand::GetTree { .. } => match self.runtime.tree().await {
+                Ok(rows) => RpcResponse::success(id, RpcResponseResult::Tree { rows }),
+                Err(error) => RpcResponse::error(id, error),
+            },
+            RpcCommand::SwitchLeaf { entry_id, .. } => {
+                match self.runtime.switch_leaf(entry_id).await {
+                    Ok(()) => RpcResponse::success(id, RpcResponseResult::SwitchLeaf {}),
+                    Err(error) => RpcResponse::error(id, error),
+                }
+            }
+            RpcCommand::Compact { instructions, .. } => {
+                match self.runtime.compact(instructions).await {
+                    Ok(result) => RpcResponse::success(
+                        id,
+                        RpcResponseResult::Compacted {
+                            entry_id: result.entry_id,
+                            first_kept_entry_id: result.first_kept_entry_id,
+                            tokens_before: result.tokens_before,
+                        },
+                    ),
+                    Err(error) => RpcResponse::error(id, error),
+                }
+            }
             RpcCommand::Shutdown { .. } => RpcResponse::success(id, RpcResponseResult::Shutdown {}),
         };
 

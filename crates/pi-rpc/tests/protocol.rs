@@ -3,6 +3,7 @@ use pi_ai_types::{
     model::{ModelId, ProviderId, ThinkingLevel},
     runtime::RuntimeEvent,
 };
+use pi_rpc::types::{RpcCompactedResult, RpcTreeRow, RpcTreeRowKind};
 use pi_rpc::{
     RpcCommand, RpcError, RpcHandler, RpcOutput, RpcPromptResult, RpcResponse, RpcResponseResult,
     RpcRuntime, RpcSessionState,
@@ -96,6 +97,73 @@ fn shutdown_command_round_trips() {
 }
 
 #[test]
+fn get_tree_command_round_trips() {
+    let command = RpcCommand::GetTree {
+        id: Some("5".into()),
+    };
+
+    let value = serde_json::to_value(&command).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "get_tree",
+            "id": "5"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<RpcCommand>(value).unwrap(),
+        command
+    );
+}
+
+#[test]
+fn switch_leaf_command_round_trips() {
+    let command = RpcCommand::SwitchLeaf {
+        id: Some("6".into()),
+        entry_id: "leaf-2".into(),
+    };
+
+    let value = serde_json::to_value(&command).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "switch_leaf",
+            "id": "6",
+            "entryId": "leaf-2"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<RpcCommand>(value).unwrap(),
+        command
+    );
+}
+
+#[test]
+fn compact_command_round_trips() {
+    let command = RpcCommand::Compact {
+        id: Some("7".into()),
+        instructions: Some("Preserve file edits.".into()),
+    };
+
+    let value = serde_json::to_value(&command).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "compact",
+            "id": "7",
+            "instructions": "Preserve file edits."
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<RpcCommand>(value).unwrap(),
+        command
+    );
+}
+
+#[test]
 fn ready_output_round_trips() {
     let output = RpcOutput::Ready {
         protocol: "pi-rpc-v0".into(),
@@ -158,6 +226,70 @@ fn success_response_output_round_trips() {
             "result": {
                 "type": "prompt",
                 "sessionId": "session-1"
+            }
+        })
+    );
+    assert_eq!(serde_json::from_value::<RpcOutput>(value).unwrap(), output);
+}
+
+#[test]
+fn tree_response_output_round_trips() {
+    let output = RpcOutput::Response(RpcResponse::success(
+        Some("tree-1".into()),
+        RpcResponseResult::Tree {
+            rows: vec![sample_tree_row()],
+        },
+    ));
+
+    let value = serde_json::to_value(&output).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "response",
+            "id": "tree-1",
+            "success": true,
+            "result": {
+                "type": "tree",
+                "rows": [{
+                    "entryId": "root",
+                    "parentId": null,
+                    "depth": 0,
+                    "kind": "message",
+                    "label": "Root",
+                    "timestamp": "2026-05-12T00:00:00.000Z",
+                    "onActivePath": true
+                }]
+            }
+        })
+    );
+    assert_eq!(serde_json::from_value::<RpcOutput>(value).unwrap(), output);
+}
+
+#[test]
+fn compacted_response_output_round_trips() {
+    let output = RpcOutput::Response(RpcResponse::success(
+        Some("compact-1".into()),
+        RpcResponseResult::Compacted {
+            entry_id: "cmp-1".into(),
+            first_kept_entry_id: "msg-7".into(),
+            tokens_before: 2048,
+        },
+    ));
+
+    let value = serde_json::to_value(&output).unwrap();
+
+    assert_eq!(
+        value,
+        json!({
+            "type": "response",
+            "id": "compact-1",
+            "success": true,
+            "result": {
+                "type": "compacted",
+                "entryId": "cmp-1",
+                "firstKeptEntryId": "msg-7",
+                "tokensBefore": 2048
             }
         })
     );
@@ -353,14 +485,73 @@ async fn handler_maps_runtime_error_response() {
     );
 }
 
+#[tokio::test]
+async fn handler_dispatches_tree_switch_leaf_and_compact() {
+    let mut handler = RpcHandler::new(RecordingRuntime::default());
+
+    let tree = handle_collect(
+        &mut handler,
+        RpcCommand::GetTree {
+            id: Some("tree-1".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        tree,
+        vec![RpcOutput::Response(RpcResponse::success(
+            Some("tree-1".into()),
+            RpcResponseResult::Tree {
+                rows: vec![sample_tree_row()]
+            }
+        ))]
+    );
+
+    let switch_leaf = handle_collect(
+        &mut handler,
+        RpcCommand::SwitchLeaf {
+            id: Some("switch-1".into()),
+            entry_id: "leaf-2".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        switch_leaf,
+        vec![RpcOutput::Response(RpcResponse::success(
+            Some("switch-1".into()),
+            RpcResponseResult::SwitchLeaf {}
+        ))]
+    );
+
+    let compact = handle_collect(
+        &mut handler,
+        RpcCommand::Compact {
+            id: Some("compact-1".into()),
+            instructions: Some("Keep the latest tool changes.".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        compact,
+        vec![RpcOutput::Response(RpcResponse::success(
+            Some("compact-1".into()),
+            RpcResponseResult::Compacted {
+                entry_id: "cmp-1".into(),
+                first_kept_entry_id: "leaf-2".into(),
+                tokens_before: 2048,
+            }
+        ))]
+    );
+}
+
 #[derive(Debug, Default)]
 struct RecordingRuntime {
     messages: Vec<String>,
     aborted: bool,
     fail_prompt: bool,
+    active_leaf: Option<String>,
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl RpcRuntime for RecordingRuntime {
     async fn prompt<F>(&mut self, message: String, mut sink: F) -> Result<RpcPromptResult, RpcError>
     where
@@ -398,6 +589,26 @@ impl RpcRuntime for RecordingRuntime {
         self.aborted = true;
         Ok(())
     }
+
+    async fn tree(&self) -> Result<Vec<RpcTreeRow>, RpcError> {
+        Ok(vec![sample_tree_row()])
+    }
+
+    async fn switch_leaf(&mut self, entry_id: String) -> Result<(), RpcError> {
+        self.active_leaf = Some(entry_id);
+        Ok(())
+    }
+
+    async fn compact(
+        &mut self,
+        _instructions: Option<String>,
+    ) -> Result<RpcCompactedResult, RpcError> {
+        Ok(RpcCompactedResult {
+            entry_id: "cmp-1".into(),
+            first_kept_entry_id: self.active_leaf.clone().unwrap_or_else(|| "root".into()),
+            tokens_before: 2048,
+        })
+    }
 }
 
 fn fake_model() -> ModelId {
@@ -420,6 +631,18 @@ fn basic_state(message_count: usize) -> RpcSessionState {
         model_id: None,
         tool_names: Vec::new(),
         active_prompt: None,
+    }
+}
+
+fn sample_tree_row() -> RpcTreeRow {
+    RpcTreeRow {
+        entry_id: "root".into(),
+        parent_id: None,
+        depth: 0,
+        kind: RpcTreeRowKind::Message,
+        label: Some("Root".into()),
+        timestamp: "2026-05-12T00:00:00.000Z".into(),
+        on_active_path: true,
     }
 }
 

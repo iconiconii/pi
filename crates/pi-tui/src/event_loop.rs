@@ -1,16 +1,24 @@
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use pi_ai_types::runtime::RuntimeEvent;
 use pi_app_config::{AuthFile, SettingsFile};
 use pi_app_core::{
-    AppCoreError, CoreConfig, CoreProviderArg, PromptRunOptions, SessionSelection,
-    append_runtime_model_change, list_core_sessions, list_provider_setup_rows,
-    list_supported_model_rows, logout_provider, persist_default_model_for_provider,
-    prepare_prompt_run, save_provider_api_key,
+    AppCoreError, CompactionSettings, CompactionSummarizer, CoreConfig, CoreProviderArg,
+    CoreSessionTreeRow, PromptRunOptions, SessionSelection, SessionTreeMode,
+    append_runtime_model_change, append_store_session_name,
+    compact_store_with_summarizer_and_instructions, create_compaction_summarizer,
+    fork_store_branch_to_new_session, list_core_sessions, list_provider_setup_rows,
+    list_supported_model_rows, load_store_session_tree, logout_provider,
+    persist_default_model_for_provider, prepare_prompt_run, save_provider_api_key,
+    switch_store_leaf,
 };
 use pi_auth_config::EnvProvider;
+use pi_session::SessionTreeEntryType;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
@@ -19,7 +27,9 @@ use crate::{
     auth_setup::AuthProviderRow,
     keymap::TuiAction,
     runtime_task::{RuntimeController, RuntimeTaskMessage},
+    slash::SlashCommand,
     transcript::Transcript,
+    tree_view::TreeSelectorRow,
 };
 
 pub trait TuiRuntimeDriver {
@@ -115,6 +125,30 @@ impl TuiSession {
         Ok(())
     }
 
+    /// Submits the current input as either a slash command or prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns slash parsing errors, busy/runtime errors, or command-specific core errors.
+    pub fn submit_input(
+        &mut self,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        let prompt = self.app.input().text().to_owned();
+        if prompt.is_empty() {
+            return Ok(());
+        }
+
+        match crate::slash::parse_prompt_input(&prompt)? {
+            None => self.submit_prompt(prompt, tx)?,
+            Some(command) => self.handle_slash_command(command, tx, env)?,
+        }
+
+        self.app.input_mut().clear();
+        Ok(())
+    }
+
     /// Applies a streaming runtime message to TUI state and restores runtime ownership on finish.
     pub fn handle_runtime_message(&mut self, message: RuntimeTaskMessage) {
         match message {
@@ -127,6 +161,14 @@ impl TuiSession {
                     self.app.fail_prompt(error.to_string());
                 } else {
                     self.app.complete_prompt();
+                }
+            }
+            RuntimeTaskMessage::CompactionFinished { runtime, result } => {
+                self.runtime.finish(runtime);
+                if let Err(error) = result {
+                    self.app.fail_compaction(error.to_string());
+                } else {
+                    self.app.complete_compaction();
                 }
             }
             RuntimeTaskMessage::Crashed { message } => {
@@ -163,6 +205,190 @@ impl TuiSession {
             .collect::<Vec<_>>();
 
         self.app.open_session_selector(rows);
+        Ok(())
+    }
+
+    /// Opens the session tree selector for switching or forking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime is busy/lost or the session tree cannot be built.
+    pub fn open_tree_selector(&mut self, mode: SessionTreeMode) -> Result<(), TuiError> {
+        let rows = self.runtime.try_with_idle_runtime(|runtime| {
+            let rows = load_store_session_tree(runtime.session())?;
+            Ok(tree_selector_rows(rows))
+        })?;
+        self.app.open_tree_selector(mode, rows);
+        Ok(())
+    }
+
+    /// Switches the active in-memory tree leaf and refreshes the transcript.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime is busy/lost, the leaf is unknown, or transcript
+    /// hydration fails.
+    pub fn switch_tree_entry(&mut self, entry_id: impl AsRef<str>) -> Result<(), TuiError> {
+        self.runtime.try_with_idle_runtime_mut(|runtime| {
+            switch_store_leaf(runtime.session_mut(), entry_id.as_ref())?;
+            Ok(())
+        })?;
+        let transcript = self
+            .runtime
+            .try_with_idle_runtime(transcript_for_prepared_session)?;
+        self.app.replace_transcript(transcript);
+        let _ = self.app.close_tree_selector();
+        Ok(())
+    }
+
+    /// Forks the selected tree entry into a new saved session and opens it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime is busy/lost, the current session has no saved path,
+    /// the selected branch cannot be cloned, or the forked runtime cannot be prepared.
+    pub fn fork_tree_entry(
+        &mut self,
+        entry_id: impl AsRef<str>,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        self.runtime.ensure_idle()?;
+        let source_path = current_session_path(&self.prompt_options)?;
+        let fork_path = self.runtime.try_with_idle_runtime(|runtime| {
+            Ok(fork_store_branch_to_new_session(
+                &self.config,
+                runtime.session(),
+                &source_path,
+                entry_id.as_ref(),
+            )?)
+        })?;
+        let prompt_options = PromptRunOptions {
+            session_selection: SessionSelection::Open(fork_path.to_string_lossy().into_owned()),
+            ..self.prompt_options.clone()
+        };
+        let prepared = match prepare_prompt_run(&self.config, prompt_options.clone(), env) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = fs::remove_file(&fork_path);
+                return Err(error.into());
+            }
+        };
+        let model = prepared.runtime.model().clone();
+        let transcript = transcript_for_prepared_session(&prepared.runtime)?;
+        let prompt_options =
+            prompt_options_for_prepared_session(prompt_options, prepared.session_path.as_deref());
+
+        self.runtime.replace_idle(prepared.runtime)?;
+        self.prompt_options = prompt_options;
+        self.prompt_block = None;
+        self.app.set_model(model.provider.0, model.id);
+        self.app.replace_transcript(transcript);
+        let _ = self.app.close_selector();
+        let _ = self.app.close_tree_selector();
+        Ok(())
+    }
+
+    /// Appends a session display name entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime is busy/lost or the name cannot be persisted.
+    pub fn name_session(&mut self, name: impl Into<String>) -> Result<(), TuiError> {
+        let name = name.into();
+        self.runtime.try_with_idle_runtime_mut(|runtime| {
+            append_store_session_name(runtime.session_mut(), &name)?;
+            Ok(())
+        })
+    }
+
+    /// Starts provider-backed manual compaction in the background.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider setup errors, busy/runtime errors, or compaction task startup errors.
+    pub fn submit_compaction(
+        &mut self,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+        instructions: Option<String>,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        let summarizer = create_compaction_summarizer(&self.config, &self.prompt_options, env)?;
+        self.submit_compaction_with_instructions_and_summarizer(tx, instructions, summarizer)
+    }
+
+    /// Starts manual compaction with an injected summarizer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` if runtime work is already in flight, or runtime-lost
+    /// errors if the controller cannot provide an idle runtime.
+    pub fn submit_compaction_with_summarizer<S>(
+        &mut self,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+        summarizer: S,
+    ) -> Result<(), TuiError>
+    where
+        S: CompactionSummarizer + Send + 'static,
+    {
+        self.submit_compaction_with_instructions_and_summarizer(tx, None, summarizer)
+    }
+
+    /// Starts manual compaction with optional instructions and an injected summarizer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TuiError::BusyPrompt` if runtime work is already in flight, or runtime-lost
+    /// errors if the controller cannot provide an idle runtime.
+    pub fn submit_compaction_with_instructions_and_summarizer<S>(
+        &mut self,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+        instructions: Option<String>,
+        mut summarizer: S,
+    ) -> Result<(), TuiError>
+    where
+        S: CompactionSummarizer + Send + 'static,
+    {
+        let settings = compaction_settings(&self.config);
+        self.runtime
+            .start_compaction(tx, move |mut runtime, mut abort| async move {
+                let result = tokio::select! {
+                    () = abort.cancelled() => Err(TuiError::CompactionAborted),
+                    result = compact_store_with_summarizer_and_instructions(
+                        runtime.session_mut(),
+                        settings,
+                        instructions,
+                        &mut summarizer,
+                    ) => result.map_err(TuiError::from),
+                };
+                (runtime, result)
+            })?;
+        self.app.begin_compaction();
+        Ok(())
+    }
+
+    /// Starts a new saved session and swaps the idle runtime to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns busy/runtime errors or core preparation errors for the new session.
+    pub fn start_new_session(&mut self, env: &impl EnvProvider) -> Result<(), TuiError> {
+        self.runtime.ensure_idle()?;
+        let prompt_options = PromptRunOptions {
+            session_selection: SessionSelection::New,
+            ..self.prompt_options.clone()
+        };
+        let prepared = prepare_prompt_run(&self.config, prompt_options.clone(), env)?;
+        let model = prepared.runtime.model().clone();
+        let prompt_options =
+            prompt_options_for_prepared_session(prompt_options, prepared.session_path.as_deref());
+
+        self.runtime.replace_idle(prepared.runtime)?;
+        self.prompt_options = prompt_options;
+        self.prompt_block = None;
+        self.app.set_model(model.provider.0, model.id);
+        self.app.replace_transcript(Transcript::default());
+        let _ = self.app.close_selector();
+        let _ = self.app.close_tree_selector();
         Ok(())
     }
 
@@ -457,6 +683,57 @@ impl TuiSession {
         self.app.set_model(model.provider.0, model.id);
         Ok(())
     }
+
+    fn handle_slash_command(
+        &mut self,
+        command: SlashCommand,
+        tx: UnboundedSender<RuntimeTaskMessage>,
+        env: &impl EnvProvider,
+    ) -> Result<(), TuiError> {
+        match command {
+            SlashCommand::Tree => self.open_tree_selector(SessionTreeMode::Switch),
+            SlashCommand::Fork => self.open_tree_selector(SessionTreeMode::Fork),
+            SlashCommand::New => self.start_new_session(env),
+            SlashCommand::Name { name } => self.name_session(name),
+            SlashCommand::Resume | SlashCommand::Session => self.open_session_selector(),
+            SlashCommand::Compact { instructions } => self.submit_compaction(tx, instructions, env),
+            SlashCommand::Help => Err(TuiError::UnsupportedSlashCommand {
+                command: "help".to_owned(),
+            }),
+        }
+    }
+}
+
+fn tree_selector_rows(rows: Vec<CoreSessionTreeRow>) -> Vec<TreeSelectorRow> {
+    rows.into_iter()
+        .map(|row| {
+            let kind = tree_entry_kind_label(row.kind);
+            let label = row
+                .label
+                .unwrap_or_else(|| format!("{kind} {}", row.entry_id));
+            TreeSelectorRow::new(
+                row.entry_id,
+                label,
+                format!("{kind}  {}", row.timestamp),
+                row.depth,
+                row.on_active_path,
+            )
+        })
+        .collect()
+}
+
+const fn tree_entry_kind_label(kind: SessionTreeEntryType) -> &'static str {
+    match kind {
+        SessionTreeEntryType::Message => "message",
+        SessionTreeEntryType::Compaction => "compaction",
+        SessionTreeEntryType::BranchSummary => "branch summary",
+        SessionTreeEntryType::Label => "label",
+        SessionTreeEntryType::ModelChange => "model change",
+        SessionTreeEntryType::ThinkingLevelChange => "thinking change",
+        SessionTreeEntryType::SessionInfo => "session info",
+        SessionTreeEntryType::Custom => "custom",
+        SessionTreeEntryType::CustomMessage => "custom message",
+    }
 }
 
 fn parse_model_selector_value(value: &str) -> Result<(String, String), TuiError> {
@@ -496,6 +773,27 @@ fn prompt_options_for_prepared_session(
             SessionSelection::Open(session_path.to_string_lossy().into_owned());
     }
     prompt_options
+}
+
+fn compaction_settings(config: &CoreConfig) -> CompactionSettings {
+    CompactionSettings::normalized(
+        config.settings.compaction.enabled,
+        config.settings.compaction.reserve_tokens,
+        config.settings.compaction.keep_recent_tokens,
+    )
+}
+
+fn current_session_path(prompt_options: &PromptRunOptions) -> Result<PathBuf, TuiError> {
+    match &prompt_options.session_selection {
+        SessionSelection::Open(path) => Ok(PathBuf::from(path)),
+        SessionSelection::New
+        | SessionSelection::NoSession
+        | SessionSelection::ContinueLatest
+        | SessionSelection::Fork(_) => Err(AppCoreError::InvalidSessionSelector {
+            selector: "<current session>".to_owned(),
+        }
+        .into()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -570,8 +868,16 @@ where
             Some(
                 AppCommand::OpenSessionSelector
                 | AppCommand::OpenModelSelector
+                | AppCommand::OpenTree
+                | AppCommand::OpenForkTree
+                | AppCommand::SwitchTreeEntry { .. }
+                | AppCommand::ForkFromTreeEntry { .. }
+                | AppCommand::StartNewSession
+                | AppCommand::NameSession { .. }
+                | AppCommand::OpenResumeSelector
                 | AppCommand::ConfirmSelector { .. }
                 | AppCommand::CancelSelector { .. }
+                | AppCommand::CancelTreeSelector { .. }
                 | AppCommand::OpenLogin
                 | AppCommand::OpenLogout
                 | AppCommand::ConfirmLoginProvider { .. }

@@ -6,6 +6,6 @@ pub mod types;
 
 pub use handler::{RpcActiveAbort, RpcHandler, RpcRuntime};
 pub use types::{
-    RpcCommand, RpcError, RpcOutput, RpcPromptResult, RpcResponse, RpcResponseResult,
-    RpcSessionState,
+    RpcCommand, RpcCompactedResult, RpcError, RpcOutput, RpcPromptResult, RpcResponse,
+    RpcResponseResult, RpcSessionState, RpcTreeRow, RpcTreeRowKind,
 };

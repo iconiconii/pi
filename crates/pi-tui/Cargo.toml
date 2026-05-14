@@ -15,17 +15,18 @@ pi-ai-types = { path = "../pi-ai-types" }
 pi-app-config = { path = "../pi-app-config" }
 pi-app-core = { path = "../pi-app-core" }
 pi-auth-config = { path = "../pi-auth-config" }
+pi-session = { path = "../pi-session" }
 crossterm.workspace = true
 ratatui.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 futures.workspace = true
 pi-ai-test-support = { path = "../pi-ai-test-support" }
-pi-session = { path = "../pi-session" }
 serde_json.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true

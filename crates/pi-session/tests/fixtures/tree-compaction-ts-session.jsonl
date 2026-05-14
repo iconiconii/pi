@@ -1,0 +1,10 @@
+{"type":"session","version":3,"id":"session-tree-compaction","timestamp":"2026-05-12T00:00:00.000Z","cwd":"/tmp/pi-tree"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-05-12T00:00:01.000Z","message":{"role":"user","content":"start","timestamp":1778515201000}}
+{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-05-12T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"fake","provider":"fake","model":"fake-model","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":1778515202000}}
+{"type":"label","id":"l1","parentId":"a1","timestamp":"2026-05-12T00:00:03.000Z","targetId":"u1","label":"root request"}
+{"type":"branch_summary","id":"bs1","parentId":"u1","timestamp":"2026-05-12T00:00:04.000Z","fromId":"u1","summary":"Alternative branch context"}
+{"type":"message","id":"u2","parentId":"bs1","timestamp":"2026-05-12T00:00:05.000Z","message":{"role":"user","content":"continue branch","timestamp":1778515205000}}
+{"type":"compaction","id":"c1","parentId":"u2","timestamp":"2026-05-12T00:00:06.000Z","summary":"Compacted old context","firstKeptEntryId":"u2","tokensBefore":1234,"details":{"readFiles":["README.md"],"modifiedFiles":["src/lib.rs"]}}
+{"type":"message","id":"a2","parentId":"c1","timestamp":"2026-05-12T00:00:07.000Z","message":{"role":"assistant","content":[{"type":"text","text":"branch done"}],"api":"fake","provider":"fake","model":"fake-model","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":1778515207000}}
+{"type":"session_info","id":"n1","parentId":"a2","timestamp":"2026-05-12T00:00:08.000Z","name":"Tree session"}
+{"type":"custom","id":"x1","parentId":"n1","timestamp":"2026-05-12T00:00:09.000Z","customType":"fixture","data":{"ok":true}}

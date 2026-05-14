@@ -10,8 +10,11 @@ use pi_ai_types::{
     stream::StopReason,
     usage::{Usage, UsageCost},
 };
-use pi_session::{MessageEntry, SessionEntry, SessionHeader, SessionStore};
-use pi_session::{ModelChangeEntry, SessionError, SessionInfoEntry};
+use pi_session::{
+    BranchSummaryEntry, CompactionEntry, CustomMessageEntry, LabelEntry, MessageEntry,
+    ModelChangeEntry, SessionEntry, SessionError, SessionHeader, SessionInfoEntry, SessionStore,
+    SessionTreeEntryType,
+};
 use pi_session::{list_sessions, resolve_session};
 
 #[test]
@@ -148,6 +151,564 @@ fn parses_representative_ts_session_fixture() {
     assert_eq!(
         store.active_messages().expect("load active messages").len(),
         2
+    );
+}
+
+#[test]
+fn opens_typescript_tree_compaction_fixture() {
+    let store = SessionStore::open("tests/fixtures/tree-compaction-ts-session.jsonl")
+        .expect("open fixture");
+
+    assert_eq!(store.header().id, "session-tree-compaction");
+    assert_eq!(store.entries().len(), 10);
+    assert_eq!(store.last_entry_id(), Some("x1"));
+}
+
+#[test]
+fn tree_includes_labels_and_active_path() {
+    let store = SessionStore::open("tests/fixtures/tree-compaction-ts-session.jsonl")
+        .expect("open fixture");
+
+    let tree = store.session_tree().expect("build session tree");
+
+    assert_eq!(tree.active_leaf_id.as_deref(), Some("x1"));
+    assert_eq!(tree.roots, vec!["u1"]);
+
+    let nodes = tree
+        .nodes
+        .iter()
+        .map(|node| (node.entry_id.as_str(), node))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    let root = nodes.get("u1").expect("root node");
+    assert_eq!(root.parent_id, None);
+    assert_eq!(root.children, vec!["a1", "bs1"]);
+    assert_eq!(root.entry_type, SessionTreeEntryType::Message);
+    assert_eq!(root.label.as_deref(), Some("root request"));
+    assert_eq!(
+        root.label_timestamp.as_deref(),
+        Some("2026-05-12T00:00:03.000Z")
+    );
+    assert!(root.on_active_path);
+    assert_eq!(root.timestamp, "2026-05-12T00:00:01.000Z");
+
+    let inactive_leaf = nodes.get("a1").expect("inactive leaf");
+    assert!(!inactive_leaf.on_active_path);
+    assert_eq!(inactive_leaf.entry_type, SessionTreeEntryType::Message);
+
+    let branch_summary = nodes.get("bs1").expect("branch summary");
+    assert!(branch_summary.on_active_path);
+    assert_eq!(branch_summary.children, vec!["u2"]);
+    assert_eq!(
+        branch_summary.entry_type,
+        SessionTreeEntryType::BranchSummary
+    );
+
+    let custom_leaf = nodes.get("x1").expect("custom leaf");
+    assert!(custom_leaf.on_active_path);
+    assert!(custom_leaf.children.is_empty());
+    assert_eq!(custom_leaf.entry_type, SessionTreeEntryType::Custom);
+}
+
+#[test]
+fn session_tree_errors_on_disconnected_cycle() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("tree-disconnected-cycle.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("session-disconnected-cycle")).expect("create");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "active",
+            Some("root"),
+            assistant_message("active"),
+        )))
+        .expect("append active leaf");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "cycle-a",
+            Some("cycle-b"),
+            user_message("cycle a"),
+        )))
+        .expect("append cycle a");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "cycle-b",
+            Some("cycle-a"),
+            assistant_message("cycle b"),
+        )))
+        .expect("append cycle b");
+    store
+        .append_session_info_entry(SessionInfoEntry {
+            id: "active-info".into(),
+            parent_id: Some("active".into()),
+            timestamp: "2026-05-12T00:00:05.000Z".into(),
+            name: Some("active branch".into()),
+        })
+        .expect("append active session info");
+
+    let error = store
+        .session_tree()
+        .expect_err("disconnected cycle should be rejected");
+
+    assert!(
+        matches!(error, SessionError::BranchCycle { id } if id == "cycle-a" || id == "cycle-b")
+    );
+}
+
+#[test]
+fn switch_leaf_changes_active_branch_without_rewriting_file() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("tree-switch.jsonl");
+    fs::copy("tests/fixtures/tree-compaction-ts-session.jsonl", &path).expect("copy fixture");
+    let before = fs::read_to_string(&path).expect("read before switch");
+
+    let mut store = SessionStore::open(&path).expect("open fixture copy");
+
+    assert_eq!(store.leaf_id(), Some("x1"));
+
+    store.switch_leaf("a1").expect("switch to alternate leaf");
+
+    let active_branch = store.active_branch_entries().expect("active branch");
+    let after = fs::read_to_string(&path).expect("read after switch");
+
+    assert_eq!(store.leaf_id(), Some("a1"));
+    assert_eq!(
+        active_branch
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Message(entry) => Some(entry.id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec!["u1", "a1"]
+    );
+    assert_eq!(after, before);
+}
+
+#[test]
+fn append_advances_active_cursor_after_switching_to_non_terminal_entry() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("cursor-advance.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("session-cursor-advance")).expect("create");
+
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "left-leaf",
+            Some("root"),
+            assistant_message("left"),
+        )))
+        .expect("append left leaf");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "right-leaf",
+            Some("root"),
+            assistant_message("right"),
+        )))
+        .expect("append right leaf");
+
+    store.switch_leaf("root").expect("switch to root cursor");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "continued-user",
+            Some("root"),
+            user_message("continued"),
+        )))
+        .expect("append continued user");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "continued-assistant",
+            Some("continued-user"),
+            assistant_message("continued reply"),
+        )))
+        .expect("append continued assistant");
+
+    let active_messages = store.active_messages().expect("active messages");
+    let active_branch = store.active_branch_entries().expect("active branch");
+    let tree = store.session_tree().expect("session tree");
+
+    assert_eq!(store.leaf_id(), Some("continued-assistant"));
+    assert_eq!(
+        active_messages,
+        vec![
+            user_message("root"),
+            user_message("continued"),
+            assistant_message("continued reply"),
+        ]
+    );
+    assert_eq!(
+        active_branch
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Message(entry) => Some(entry.id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec!["root", "continued-user", "continued-assistant"]
+    );
+    assert_eq!(tree.active_leaf_id.as_deref(), Some("continued-assistant"));
+    assert!(
+        tree.nodes
+            .iter()
+            .find(|node| node.entry_id == "continued-assistant")
+            .expect("continued assistant node")
+            .on_active_path
+    );
+}
+
+#[test]
+fn tree_compaction_fixture_active_messages_follow_non_message_entries() {
+    let store = SessionStore::open("tests/fixtures/tree-compaction-ts-session.jsonl")
+        .expect("open fixture");
+
+    let active_messages = store.active_messages().expect("load active messages");
+
+    assert_eq!(
+        active_messages,
+        vec![
+            AiMessage::User(UserMessage {
+                content: UserContent::Text(
+                    "Compaction summary (tokens before: 1234): Compacted old context".into(),
+                ),
+                timestamp: 0,
+            }),
+            AiMessage::User(UserMessage {
+                content: UserContent::Text("continue branch".into()),
+                timestamp: 1_778_515_205_000,
+            }),
+            AiMessage::Assistant(AssistantMessage {
+                content: vec![AssistantContentPart::Text {
+                    text: "branch done".into(),
+                    text_signature: None,
+                }],
+                api: "fake".into(),
+                provider: "fake".into(),
+                model: "fake-model".into(),
+                response_model: None,
+                response_id: None,
+                diagnostics: Vec::new(),
+                usage: Usage {
+                    input: 1,
+                    output: 1,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 2,
+                    cost: UsageCost {
+                        input: 0.0,
+                        output: 0.0,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                        total: 0.0,
+                    },
+                },
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: 1_778_515_207_000,
+            }),
+        ]
+    );
+}
+
+#[test]
+fn active_messages_include_compaction_summary_and_kept_messages() {
+    let store = SessionStore::open("tests/fixtures/tree-compaction-ts-session.jsonl")
+        .expect("open fixture");
+
+    let messages = store.active_messages().expect("load active messages");
+
+    assert!(messages.iter().any(|message| {
+        message_text_content(message).is_some_and(|text| text.contains("Compacted old context"))
+    }));
+    assert!(messages.iter().any(|message| {
+        message_text_content(message).is_some_and(|text| text == "continue branch")
+    }));
+    assert!(
+        !messages
+            .iter()
+            .any(|message| { message_text_content(message).is_some_and(|text| text == "start") })
+    );
+}
+
+#[test]
+fn branch_summary_contributes_context_message() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("branch-summary-context.jsonl");
+    let mut store = SessionStore::create(&path, session_header("session-branch-summary-context"))
+        .expect("create");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append_branch_summary(BranchSummaryEntry {
+            id: "bs1".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-12T00:00:02.000Z".into(),
+            from_id: "root".into(),
+            summary: "Alternative branch context".into(),
+            details: None,
+            from_hook: None,
+        })
+        .expect("append branch summary");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "leaf",
+            Some("bs1"),
+            assistant_message("leaf"),
+        )))
+        .expect("append leaf");
+
+    let messages = store.active_messages().expect("load active messages");
+
+    assert!(messages.iter().any(|message| {
+        message_text_content(message)
+            .is_some_and(|text| text.contains("Alternative branch context"))
+    }));
+}
+
+#[test]
+fn supported_custom_message_contributes_context_on_non_compacted_path() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("custom-message-supported.jsonl");
+    let mut store = SessionStore::create(&path, session_header("session-custom-message-supported"))
+        .expect("create");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append(SessionEntry::CustomMessage(CustomMessageEntry {
+            id: "cm1".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-12T00:00:02.000Z".into(),
+            custom_type: "fixture".into(),
+            content: serde_json::json!([
+                { "type": "text", "text": "custom context line 1" },
+                { "type": "text", "text": "custom context line 2" }
+            ]),
+            details: None,
+            display: true,
+        }))
+        .expect("append custom message");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "leaf",
+            Some("cm1"),
+            assistant_message("leaf"),
+        )))
+        .expect("append leaf");
+
+    let messages = store.active_messages().expect("load active messages");
+
+    assert!(messages.iter().any(|message| {
+        message_text_content(message)
+            .is_some_and(|text| text == "custom context line 1\ncustom context line 2")
+    }));
+}
+
+#[test]
+fn supported_custom_message_before_compaction_boundary_is_excluded() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir
+        .path()
+        .join("custom-message-compaction-window.jsonl");
+    let mut store = SessionStore::create(
+        &path,
+        session_header("session-custom-message-compaction-window"),
+    )
+    .expect("create");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append(SessionEntry::CustomMessage(CustomMessageEntry {
+            id: "cm1".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-12T00:00:02.000Z".into(),
+            custom_type: "fixture".into(),
+            content: serde_json::json!("custom before boundary"),
+            details: None,
+            display: true,
+        }))
+        .expect("append custom message");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "kept",
+            Some("cm1"),
+            user_message("kept"),
+        )))
+        .expect("append kept");
+    store
+        .append_compaction(CompactionEntry {
+            id: "c1".into(),
+            parent_id: Some("kept".into()),
+            timestamp: "2026-05-12T00:00:03.000Z".into(),
+            summary: "summary".into(),
+            first_kept_entry_id: "kept".into(),
+            tokens_before: 42,
+            details: None,
+            from_hook: None,
+        })
+        .expect("append compaction");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "leaf",
+            Some("c1"),
+            assistant_message("leaf"),
+        )))
+        .expect("append leaf");
+
+    let messages = store.active_messages().expect("load active messages");
+
+    assert!(!messages.iter().any(|message| {
+        message_text_content(message).is_some_and(|text| text == "custom before boundary")
+    }));
+    assert!(
+        messages
+            .iter()
+            .any(|message| { message_text_content(message).is_some_and(|text| text == "kept") })
+    );
+}
+
+#[test]
+fn opens_custom_message_session_entry() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("custom-message.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"custom-message-session\",\"timestamp\":\"2026-05-12T00:00:00.000Z\",\"cwd\":\"/tmp/pi-tree\"}\n",
+            "{\"type\":\"custom_message\",\"id\":\"cm1\",\"parentId\":null,\"timestamp\":\"2026-05-12T00:00:01.000Z\",\"customType\":\"fixture\",\"content\":{\"ok\":true},\"details\":{\"note\":\"parsed only\"},\"display\":true}\n"
+        ),
+    )
+    .expect("write custom message session");
+
+    let store = SessionStore::open(&path).expect("open custom message fixture");
+
+    assert_eq!(store.header().id, "custom-message-session");
+    assert_eq!(store.entries().len(), 2);
+    assert_eq!(store.last_entry_id(), Some("cm1"));
+}
+
+#[test]
+fn append_helpers_write_expected_entry_variants() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("append-helpers.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("append-helpers-session")).expect("create");
+
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append_branch_summary(BranchSummaryEntry {
+            id: "bs1".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-12T00:00:02.000Z".into(),
+            from_id: "root".into(),
+            summary: "Alternative branch context".into(),
+            details: None,
+            from_hook: None,
+        })
+        .expect("append branch summary");
+    store
+        .append_compaction(CompactionEntry {
+            id: "c1".into(),
+            parent_id: Some("bs1".into()),
+            timestamp: "2026-05-12T00:00:03.000Z".into(),
+            summary: "Compacted old context".into(),
+            first_kept_entry_id: "root".into(),
+            tokens_before: 1234,
+            details: None,
+            from_hook: None,
+        })
+        .expect("append compaction");
+    store
+        .append_label(LabelEntry {
+            id: "l1".into(),
+            parent_id: Some("c1".into()),
+            timestamp: "2026-05-12T00:00:04.000Z".into(),
+            target_id: "root".into(),
+            label: Some("root request".into()),
+        })
+        .expect("append label");
+    store
+        .append_session_info_entry(SessionInfoEntry {
+            id: "n1".into(),
+            parent_id: Some("l1".into()),
+            timestamp: "2026-05-12T00:00:05.000Z".into(),
+            name: Some("Tree session".into()),
+        })
+        .expect("append session info");
+
+    let reopened = SessionStore::open(&path).expect("reopen store");
+
+    assert_eq!(
+        reopened.entries(),
+        &[
+            SessionEntry::Session(session_header("append-helpers-session")),
+            SessionEntry::Message(message_entry("root", None, user_message("root"))),
+            SessionEntry::BranchSummary(BranchSummaryEntry {
+                id: "bs1".into(),
+                parent_id: Some("root".into()),
+                timestamp: "2026-05-12T00:00:02.000Z".into(),
+                from_id: "root".into(),
+                summary: "Alternative branch context".into(),
+                details: None,
+                from_hook: None,
+            }),
+            SessionEntry::Compaction(CompactionEntry {
+                id: "c1".into(),
+                parent_id: Some("bs1".into()),
+                timestamp: "2026-05-12T00:00:03.000Z".into(),
+                summary: "Compacted old context".into(),
+                first_kept_entry_id: "root".into(),
+                tokens_before: 1234,
+                details: None,
+                from_hook: None,
+            }),
+            SessionEntry::Label(LabelEntry {
+                id: "l1".into(),
+                parent_id: Some("c1".into()),
+                timestamp: "2026-05-12T00:00:04.000Z".into(),
+                target_id: "root".into(),
+                label: Some("root request".into()),
+            }),
+            SessionEntry::SessionInfo(SessionInfoEntry {
+                id: "n1".into(),
+                parent_id: Some("l1".into()),
+                timestamp: "2026-05-12T00:00:05.000Z".into(),
+                name: Some("Tree session".into()),
+            }),
+        ]
     );
 }
 
@@ -295,6 +856,139 @@ fn fork_to_errors_without_overwriting_existing_target() {
 }
 
 #[test]
+fn clone_branch_to_preserves_labels_for_cloned_branch_only() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let source_path = temp_dir.path().join("source.jsonl");
+    let clone_path = temp_dir.path().join("clone.jsonl");
+    fs::copy(
+        "tests/fixtures/tree-compaction-ts-session.jsonl",
+        &source_path,
+    )
+    .expect("copy");
+    let source = SessionStore::open(&source_path).expect("open source");
+
+    let clone = source
+        .clone_branch_to("a1", &clone_path, session_header("session-clone"))
+        .expect("clone branch");
+    let reopened = SessionStore::open(&clone_path).expect("open clone");
+
+    assert_eq!(clone.path(), clone_path.as_path());
+    assert_eq!(
+        reopened.entries(),
+        &[
+            SessionEntry::Session(session_header("session-clone")),
+            SessionEntry::Message(MessageEntry {
+                id: "u1".into(),
+                parent_id: None,
+                timestamp: "2026-05-12T00:00:01.000Z".into(),
+                message: AiMessage::User(UserMessage {
+                    content: UserContent::Text("start".into()),
+                    timestamp: 1_778_515_201_000,
+                }),
+            }),
+            SessionEntry::Message(MessageEntry {
+                id: "a1".into(),
+                parent_id: Some("u1".into()),
+                timestamp: "2026-05-12T00:00:02.000Z".into(),
+                message: AiMessage::Assistant(AssistantMessage {
+                    content: vec![AssistantContentPart::Text {
+                        text: "done".into(),
+                        text_signature: None,
+                    }],
+                    api: "fake".into(),
+                    provider: "fake".into(),
+                    model: "fake-model".into(),
+                    response_model: None,
+                    response_id: None,
+                    diagnostics: Vec::new(),
+                    usage: Usage {
+                        input: 1,
+                        output: 1,
+                        cache_read: 0,
+                        cache_write: 0,
+                        total_tokens: 2,
+                        cost: UsageCost {
+                            input: 0.0,
+                            output: 0.0,
+                            cache_read: 0.0,
+                            cache_write: 0.0,
+                            total: 0.0,
+                        },
+                    },
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 1_778_515_202_000,
+                }),
+            }),
+            SessionEntry::Label(LabelEntry {
+                id: "l1".into(),
+                parent_id: Some("a1".into()),
+                timestamp: "2026-05-12T00:00:03.000Z".into(),
+                target_id: "u1".into(),
+                label: Some("root request".into()),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn clone_branch_to_skips_labels_outside_selected_branch() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let source_path = temp_dir.path().join("source-off-branch.jsonl");
+    let clone_path = temp_dir.path().join("clone-off-branch.jsonl");
+    let mut source =
+        SessionStore::create(&source_path, session_header("session-off-branch")).expect("create");
+
+    source
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    source
+        .append(SessionEntry::Message(message_entry(
+            "left",
+            Some("root"),
+            assistant_message("left"),
+        )))
+        .expect("append left");
+    source
+        .append_label(LabelEntry {
+            id: "left-label".into(),
+            parent_id: Some("left".into()),
+            timestamp: "2026-05-12T00:00:03.000Z".into(),
+            target_id: "root".into(),
+            label: Some("left label".into()),
+        })
+        .expect("append left label");
+    source
+        .append(SessionEntry::Message(message_entry(
+            "right",
+            Some("root"),
+            assistant_message("right"),
+        )))
+        .expect("append right");
+
+    source
+        .clone_branch_to("right", &clone_path, session_header("session-clone-right"))
+        .expect("clone right branch");
+    let reopened = SessionStore::open(&clone_path).expect("open clone");
+
+    assert_eq!(
+        reopened
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Label(entry) => Some(entry.id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
 fn open_errors_on_missing_header() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let path = temp_dir.path().join("empty.jsonl");
@@ -387,7 +1081,9 @@ fn active_messages_errors_on_cycle_in_active_leaf_chain() {
 
     let error = store.active_messages().expect_err("cycle should fail");
 
-    assert!(matches!(error, SessionError::BranchCycle { id } if id == "entry-b"));
+    assert!(
+        matches!(error, SessionError::BranchCycle { id } if id == "entry-a" || id == "entry-b")
+    );
 }
 
 #[test]
@@ -416,6 +1112,113 @@ fn active_messages_errors_on_duplicate_entry_ids() {
         .expect_err("duplicate ids should fail");
 
     assert!(matches!(error, SessionError::DuplicateEntryId { id } if id == "duplicate"));
+}
+
+#[test]
+fn active_messages_errors_when_compaction_boundary_is_missing_on_active_branch() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("compaction-boundary-missing.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("session-compaction-boundary")).expect("create");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append_branch_summary(BranchSummaryEntry {
+            id: "bs1".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-12T00:00:02.000Z".into(),
+            from_id: "root".into(),
+            summary: "branch".into(),
+            details: None,
+            from_hook: None,
+        })
+        .expect("append branch summary");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "kept",
+            Some("bs1"),
+            user_message("kept"),
+        )))
+        .expect("append kept");
+    store
+        .append_compaction(CompactionEntry {
+            id: "c1".into(),
+            parent_id: Some("kept".into()),
+            timestamp: "2026-05-12T00:00:03.000Z".into(),
+            summary: "summary".into(),
+            first_kept_entry_id: "off-branch".into(),
+            tokens_before: 42,
+            details: None,
+            from_hook: None,
+        })
+        .expect("append compaction");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "leaf",
+            Some("c1"),
+            assistant_message("leaf"),
+        )))
+        .expect("append leaf");
+
+    let error = store
+        .active_messages()
+        .expect_err("missing compaction boundary should fail");
+
+    assert!(matches!(
+        error,
+        SessionError::CompactionBoundaryMissing {
+            compaction_id,
+            first_kept_entry_id
+        } if compaction_id == "c1" && first_kept_entry_id == "off-branch"
+    ));
+}
+
+#[test]
+fn active_messages_skip_unsupported_custom_message_payloads() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("custom-message-unsupported.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("session-custom-message-unsupported"))
+            .expect("create");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+    store
+        .append(SessionEntry::CustomMessage(CustomMessageEntry {
+            id: "cm1".into(),
+            parent_id: Some("root".into()),
+            timestamp: "2026-05-12T00:00:02.000Z".into(),
+            custom_type: "fixture".into(),
+            content: serde_json::json!({ "unsupported": true }),
+            details: Some(serde_json::json!({ "note": "skip me" })),
+            display: true,
+        }))
+        .expect("append custom message");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "leaf",
+            Some("cm1"),
+            assistant_message("leaf"),
+        )))
+        .expect("append leaf");
+
+    let active_messages = store
+        .active_messages()
+        .expect("unsupported custom payload should be skipped");
+
+    assert_eq!(
+        active_messages,
+        vec![user_message("root"), assistant_message("leaf")]
+    );
 }
 
 #[test]
@@ -471,6 +1274,83 @@ fn active_messages_uses_session_info_as_latest_leaf() {
     let active_messages = store.active_messages().expect("load active messages");
 
     assert_eq!(active_messages, vec![user_message("root")]);
+}
+
+#[test]
+fn builds_10000_entry_linear_tree_without_recursion_overflow() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("large-linear.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("large-linear")).expect("create session");
+    let mut parent_id = None;
+
+    for index in 0..10_000 {
+        let id = format!("n{index}");
+        store
+            .append(SessionEntry::Message(message_entry(
+                &id,
+                parent_id.as_deref(),
+                user_message(&format!("message {index}")),
+            )))
+            .expect("append linear message");
+        parent_id = Some(id);
+    }
+
+    let tree = store.session_tree().expect("build linear tree");
+
+    assert_eq!(tree.nodes.len(), 10_000);
+    assert_eq!(tree.roots, vec!["n0"]);
+    assert_eq!(tree.active_leaf_id.as_deref(), Some("n9999"));
+    assert_eq!(
+        tree.nodes.iter().filter(|node| node.on_active_path).count(),
+        10_000
+    );
+}
+
+#[test]
+fn builds_10000_entry_branchy_tree_and_marks_active_path() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("large-branchy.jsonl");
+    let mut store =
+        SessionStore::create(&path, session_header("large-branchy")).expect("create session");
+    store
+        .append(SessionEntry::Message(message_entry(
+            "root",
+            None,
+            user_message("root"),
+        )))
+        .expect("append root");
+
+    for branch in 0..100 {
+        let mut parent_id = "root".to_owned();
+        for depth in 0..100 {
+            let id = format!("b{branch}-{depth}");
+            store
+                .append(SessionEntry::Message(message_entry(
+                    &id,
+                    Some(&parent_id),
+                    user_message(&format!("branch {branch} depth {depth}")),
+                )))
+                .expect("append branch message");
+            parent_id = id;
+        }
+    }
+
+    let tree = store.session_tree().expect("build branchy tree");
+    let root = tree
+        .nodes
+        .iter()
+        .find(|node| node.entry_id == "root")
+        .expect("root node exists");
+
+    assert_eq!(tree.nodes.len(), 10_001);
+    assert_eq!(tree.roots, vec!["root"]);
+    assert_eq!(root.children.len(), 100);
+    assert_eq!(tree.active_leaf_id.as_deref(), Some("b99-99"));
+    assert_eq!(
+        tree.nodes.iter().filter(|node| node.on_active_path).count(),
+        101
+    );
 }
 
 #[test]
@@ -571,4 +1451,23 @@ fn assistant_message(text: &str) -> AiMessage {
         error_message: None,
         timestamp: 124,
     })
+}
+
+fn message_text_content(message: &AiMessage) -> Option<&str> {
+    match message {
+        AiMessage::User(user) => match &user.content {
+            UserContent::Text(text) => Some(text.as_str()),
+            UserContent::Parts(parts) => {
+                if parts.len() != 1 {
+                    return None;
+                }
+
+                match &parts[0] {
+                    UserContentPart::Text { text, .. } => Some(text.as_str()),
+                    UserContentPart::Image { .. } => None,
+                }
+            }
+        },
+        AiMessage::Assistant(_) | AiMessage::ToolResult(_) => None,
+    }
 }
